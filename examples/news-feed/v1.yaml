@@ -1,0 +1,56 @@
+# News feed v1: straight to the database
+# Reading a feed loads the timeline, then each of 10 authors' profiles one by
+# one (the classic "N+1 queries" problem), then ads. Posting writes the post,
+# then updates followers' timelines, the search index, and notifications
+# while the user waits. A viral moment doubles feed reads.
+#
+#   read_feed: api -> feed -> (db, db x10, ads)
+#   post:      api -> posts -> (db, timeline_writer, search, notifier)
+#
+# Each later version makes one change:
+#   archsim run examples/news-feed/v1.yaml examples/news-feed/v2.yaml examples/news-feed/v3.yaml examples/news-feed/v4.yaml
+
+name: v1-direct
+duration: 120           # 2 minutes
+seed: 5
+
+nodes:
+  api:             {workers: 50, service_time: 0.002}
+  feed:            {workers: 40, service_time: 0.005}
+  posts:           {workers: 10, service_time: 0.005}
+  db:              {workers: 4,  service_time: 0.004}   # connection pool
+  ads:             {workers: 20, service_time: 0.08}
+  timeline_writer: {workers: 10, service_time: 0.2}     # writes to every follower's timeline
+  search:          {workers: 5,  service_time: 0.05}
+  notifier:        {workers: 5,  service_time: 0.05}
+
+flows:
+  read_feed:
+    rate: 50
+    spikes:
+      - {start: 40, duration: 30, multiplier: 2}    # something goes viral
+    request:
+      node: api
+      timeout: 3
+      calls:
+        - node: feed
+          calls:
+            - node: db              # the timeline: which posts to show
+              service_time: 0.02
+            - node: db              # one author's profile...
+              repeat: 10            # ...for each of 10 posts
+            - node: ads
+
+  post:
+    rate: 5
+    request:
+      node: api
+      timeout: 3
+      calls:
+        - node: posts
+          calls:
+            - node: db              # save the post
+              service_time: 0.01
+            - node: timeline_writer
+            - node: search
+            - node: notifier

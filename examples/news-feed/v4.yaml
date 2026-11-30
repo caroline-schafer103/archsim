@@ -1,0 +1,58 @@
+# News feed v4: publish new posts to a topic
+# Same as v3, but posting just saves the post and publishes an event.
+# Timelines, search and notifications subscribe to the topic and catch up
+# asynchronously, so the user isn't kept waiting for them.
+#
+#   read_feed: api -> feed -> (db & profiles x10 & ads)
+#   post:      api -> posts -> (db, post_created) => timeline_writer, search, notifier
+
+name: v4-topic
+duration: 120           # 2 minutes
+seed: 5
+
+nodes:
+  api:             {workers: 50, service_time: 0.002}
+  feed:            {workers: 40, service_time: 0.005}
+  posts:           {workers: 10, service_time: 0.005}
+  db:              {workers: 4,  service_time: 0.004}   # connection pool
+  profiles:        {type: cache, workers: 20, service_time: 0.005, hit_ratio: 0.95, backing: db}
+  ads:             {workers: 20, service_time: 0.08}
+  timeline_writer: {workers: 10, service_time: 0.2}     # writes to every follower's timeline
+  search:          {workers: 5,  service_time: 0.05}
+  notifier:        {workers: 5,  service_time: 0.05}
+  post_created:                                         # a message broker, e.g. Kafka
+    type: topic
+    subscribers:
+      - node: timeline_writer
+      - node: search
+      - node: notifier
+
+flows:
+  read_feed:
+    rate: 50
+    spikes:
+      - {start: 40, duration: 30, multiplier: 2}    # something goes viral
+    request:
+      node: api
+      timeout: 3
+      calls:
+        - node: feed
+          parallel: true            # ask for everything at once
+          calls:
+            - node: db              # the timeline: which posts to show
+              service_time: 0.02
+            - node: profiles        # one author's profile, from the cache...
+              repeat: 10            # ...for each of 10 posts
+            - node: ads
+
+  post:
+    rate: 5
+    request:
+      node: api
+      timeout: 3
+      calls:
+        - node: posts
+          calls:
+            - node: db              # save the post
+              service_time: 0.01
+            - node: post_created    # publish; subscribers catch up on their own

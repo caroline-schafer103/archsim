@@ -69,6 +69,9 @@ class _Streams:
             return random.Random(f"{self.seed}-service{suffix}")
         return random.Random(f"{self.seed}-service-{node}")
 
+    def routing(self, node: str) -> random.Random:
+        return random.Random(f"{self.seed}-routing-{node}")
+
     def arrivals(self, flow: str) -> random.Random:
         if self.legacy:
             return random.Random(f"{self.seed}-arrivals")
@@ -95,7 +98,7 @@ def run(config: AnyConfig) -> SimResults:
 
     built: dict[str, _BuiltNode] = {}
     for index, (name, spec) in enumerate(graph.nodes.items()):
-        node = Node(sim, name, spec.workers, streams.service(index, name))
+        node = Node(sim, name, spec.workers, streams.service(index, name), streams.routing(name))
         node.on_complete = completed.append
         built[name] = _BuiltNode(name, node, Recorder(sim, [node]))
     system = Recorder(sim, [b.node for b in built.values()])
@@ -106,10 +109,16 @@ def run(config: AnyConfig) -> SimResults:
         return CallPlan(
             built[call.node].node,
             _distribution(spec.service, mean),
-            calls=[plan(c) for c in call.calls],
-            then=[plan(c) for c in call.then],
+            calls=plans(graph.sync_calls(call)),
+            then=plans(graph.async_calls(call)),
             timeout=call.timeout,
+            probability=call.probability,
+            parallel=call.parallel,
         )
+
+    def plans(calls: list[CallSpec]) -> list[CallPlan]:
+        # `repeat` is just the same call several times in a row.
+        return [p for c in calls for p in [plan(c)] * c.repeat]
 
     # Each flow's arrivals use their own stream, so every config with the same
     # seed sees the same traffic, and comparisons are apples-to-apples.

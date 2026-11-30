@@ -58,9 +58,9 @@ export default function App() {
   }, [])
 
   const loadExample = useCallback(
-    (example: Example) => {
+    (example: Example, run_ = 0) => {
       setExampleId(example.id)
-      setSelectedRun(0)
+      setSelectedRun(run_)
       setResults(null)
       if (isGraph(example.config)) {
         const versions = example.versions.map((v) => ({ id: v.id, text: v.source }))
@@ -87,7 +87,9 @@ export default function App() {
         // ?example=web-shop opens that example directly.
         const wanted = new URLSearchParams(window.location.search).get('example') ?? DEFAULT_EXAMPLE
         const first = list.find((e) => e.id === wanted) ?? list.find((e) => e.id === DEFAULT_EXAMPLE) ?? list[0]
-        if (first) loadExample(first)
+        // ?run=2 shows the third run (e.g. v3) in the diagram.
+        const runIndex = Number(new URLSearchParams(window.location.search).get('run') ?? 0) || 0
+        if (first) loadExample(first, runIndex)
       })
       .catch((e: Error) => setError(`${e.message}. Is the API running? Start it with: archsim serve`))
   }, [loadExample])

@@ -1,5 +1,5 @@
 import { count, decimal, percent, rate, seconds } from '../format'
-import { isGraph, walkCalls, type Bottleneck, type GraphConfig, type SimResults } from '../types'
+import { isGraph, isOverloaded, walkCalls, type Bottleneck, type GraphConfig, type SimResults } from '../types'
 import { SERIES } from './QueueCharts'
 
 /** Headline numbers for one run, plus a plain-English read of the bottleneck. */
@@ -76,8 +76,16 @@ function GraphSummary({ result }: { result: SimResults }) {
         )}
         <Tile
           label="Bottleneck"
-          value={b ? b.stage : 'None'}
-          hint={b ? (b.chain.length ? `work piles up at ${b.chain[0].node}` : `${percent(b.wait_share)} of all waiting`) : 'nothing had to wait'}
+          value={b && isOverloaded(b) ? b.stage : 'None'}
+          hint={
+            !b
+              ? 'nothing had to wait'
+              : !isOverloaded(b)
+                ? `nothing overloaded; ${b.stage} is ${percent(b.utilization)} busy`
+                : b.chain.length
+                  ? `work piles up at ${b.chain[0].node}`
+                  : `${percent(b.wait_share)} of all waiting`
+          }
         />
       </div>
 
@@ -97,6 +105,14 @@ function GraphSummary({ result }: { result: SimResults }) {
 
 /** The bottleneck in one sentence, following the waiting from where work piles up to its cause. */
 export function BottleneckInsight({ b }: { b: Bottleneck }) {
+  if (!isOverloaded(b)) {
+    return (
+      <p className="insight">
+        Nothing is overloaded. The little waiting there is happens mostly at <strong>{b.stage}</strong> (
+        {percent(b.wait_share)} of it), which is {percent(b.utilization)} busy.
+      </p>
+    )
+  }
   if (!b.chain.length) {
     return (
       <p className="insight">
@@ -198,7 +214,9 @@ function graphSections(results: SimResults[]): [string | null, Row[]][] {
   return [
     [null, overview],
     ...flowNames.map((name): [string, Row[]] => {
-      const hasAsync = graphs.some((g) => g.flows[name] && walkCalls(g.flows[name].request).some((c) => c.then.length))
+      const hasAsync = graphs.some(
+        (g) => g.flows[name] && walkCalls(g.flows[name].request).some((c) => c.then.length || g.nodes[c.node]?.type === 'topic'),
+      )
       const rows: Row[] = [['Requests', fl(name, (f) => count(f.generated))]]
       if (hasTimeouts) rows.push(['Failed', fl(name, (f) => count(f.failed))])
       rows.push(

@@ -135,7 +135,7 @@ def _sections(results: list[SimResults]) -> list[tuple[str | None, list[Row]]]:
         has_timeouts = any(f.has_timeouts for g in graphs for f in g.flows.values())
         for name in _ordered_union([[f.name for f in r.flows] for r in results]):
             flows = [g.flows[name] for g in graphs if name in g.flows]
-            has_async = any(f.has_async for f in flows)
+            has_async = any(g.has_async(g.flows[name]) for g in graphs if name in g.flows)
             sections.append((f"[flow {name}]", _flow_rows(name, has_async, any(f.has_timeouts for f in flows))))
         for name in node_names:
             waits = any(s.name == name and s.waiting_on for r in results for s in r.stages)
@@ -187,7 +187,17 @@ def print_notes(results: list[SimResults]) -> None:
             )
 
 
+# Below this utilization (with no waiting cascade), the node where most waiting
+# happens isn't really a bottleneck: nothing is overloaded.
+OVERLOADED = 0.7
+
+
 def bottleneck_sentence(name: str, b: Bottleneck) -> str:
+    if not b.chain and b.utilization < OVERLOADED:
+        return (
+            f"Bottleneck ({name}): nothing is overloaded. The little waiting there is happens mostly at "
+            f"{b.stage} ({b.wait_share:.0%} of it), which is {b.utilization:.0%} busy."
+        )
     if not b.chain:
         return (
             f"Bottleneck ({name}): {b.stage} is {b.utilization:.0%} busy "
@@ -236,12 +246,22 @@ def _print_graph_summary(config: GraphConfig) -> None:
 
 
 def _call_path(call) -> str:
-    """A call tree as text, e.g. 'api -> db => email' (-> waits, => doesn't)."""
+    """A call tree as text, e.g. 'api -> db x2 => email 10%'.
+
+    -> waits, => doesn't; (a, b) one after another, (a & b) at the same time.
+    """
     text = call.node
-    for arrow, children in (("->", call.calls), ("=>", call.then)):
+    if call.repeat > 1:
+        text += f" x{call.repeat}"
+    if call.probability < 1:
+        text += f" {call.probability:.0%}"
+    for arrow, children, joiner in (
+        ("->", call.calls, " & " if call.parallel else ", "),
+        ("=>", call.then, ", "),
+    ):
         if children:
             parts = [_call_path(c) for c in children]
-            text += f" {arrow} " + (parts[0] if len(parts) == 1 else "(" + ", ".join(parts) + ")")
+            text += f" {arrow} " + (parts[0] if len(parts) == 1 else "(" + joiner.join(parts) + ")")
     return text
 
 

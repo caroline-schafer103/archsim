@@ -1,5 +1,6 @@
+import { useEffect, useRef, useState } from 'react'
 import { count, percent, rate, seconds } from '../format'
-import type { CallSpec, GraphConfig, SimResults, StageResults } from '../types'
+import { isOverloaded, type CallSpec, type GraphConfig, type SimResults, type StageResults } from '../types'
 
 interface Props {
   config: GraphConfig
@@ -11,13 +12,14 @@ interface Edge {
   from: string // a node name, or `flow:<name>` for a flow's entry
   to: string
   kind: EdgeKind
+  labels: string[] // e.g. '×10', '5% miss', 'parallel'
 }
 
-const NODE_W = 196
+const NODE_W = 172
 const NODE_H = 150
-const FLOW_W = 150
+const FLOW_W = 128
 const FLOW_H = 70
-const COL_GAP = 64
+const COL_GAP = 58
 const ROW_GAP = 16
 
 /**
@@ -29,7 +31,8 @@ const ROW_GAP = 16
 export function GraphDiagram({ config, result }: Props) {
   const edges = collectEdges(config)
   const columns = layout(config, edges)
-  const b = result?.bottleneck ?? null
+  const found = result?.bottleneck ?? null
+  const b = found && isOverloaded(found) ? found : null // a calm system has no bottleneck badge
   const blamed = new Set((b?.chain ?? []).map((s) => `${s.node}>${s.waits_on}`))
   const pilesUpAt = b?.chain[0]?.node
 
@@ -52,10 +55,27 @@ export function GraphDiagram({ config, result }: Props) {
   })
   const width = FLOW_W + columns.length * (NODE_W + COL_GAP)
 
+  // Shrink a wide diagram to fit the panel rather than scrolling it.
+  const box = useRef<HTMLDivElement>(null)
+  const [available, setAvailable] = useState(width)
+  useEffect(() => {
+    const el = box.current
+    if (!el) return
+    const observer = new ResizeObserver(([entry]) => setAvailable(entry.contentRect.width))
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+  const scale = Math.max(0.7, Math.min(1, available / width))
+
   return (
     <div className="graph">
-      <div className="graph-scroll">
-        <div className="graph-canvas" style={{ width, height }} role="list" aria-label="Architecture">
+      <div className="graph-scroll" ref={box} style={{ height: height * scale + 8 }}>
+        <div
+          className="graph-canvas"
+          style={{ width, height, transform: `scale(${scale})`, transformOrigin: 'top left' }}
+          role="list"
+          aria-label="Architecture"
+        >
           <svg className="graph-edges" width={width} height={height} aria-hidden>
             <defs>
               {(['plain', 'blame'] as const).map((k) => (
@@ -77,13 +97,17 @@ export function GraphDiagram({ config, result }: Props) {
               const d = backwards
                 ? `M${x1},${y1} C${x1 + 60},${y1 - 90} ${x2 - 60},${y2 - 90} ${x2},${y2}`
                 : `M${x1},${y1} C${x1 + bend},${y1} ${x2 - bend},${y2} ${x2},${y2}`
+              const label = e.labels.join(' · ')
               return (
-                <path
-                  key={`${e.from}>${e.to}>${e.kind}`}
-                  d={d}
-                  className={`edge ${e.kind}${hot ? ' blame' : ''}`}
-                  markerEnd={`url(#arrow-${hot ? 'blame' : 'plain'})`}
-                />
+                <g key={`${e.from}>${e.to}>${e.kind}`}>
+                  <path d={d} className={`edge ${e.kind}${hot ? ' blame' : ''}`} markerEnd={`url(#arrow-${hot ? 'blame' : 'plain'})`} />
+                  {label && (
+                    // Near the arrowhead, so labels on edges into one node don't collide at the midpoint.
+                    <text x={backwards ? (x1 + x2) / 2 : x2 - 10} y={backwards ? Math.min(y1, y2) - 70 : y2 - 7} className="edge-label" textAnchor="end">
+                      {label}
+                    </text>
+                  )}
+                </g>
               )
             })}
           </svg>
@@ -131,6 +155,8 @@ export function GraphDiagram({ config, result }: Props) {
                   {pilesUpAt === name && !isCause && <span className="badge warning">Queues here</span>}
                 </div>
                 <div className="node-meta">
+                  {node.type === 'cache' && <span className="node-type">cache · {percent(node.hit_ratio ?? 0)} hits · </span>}
+                  {node.type === 'topic' && <span className="node-type">topic · </span>}
                   {node.workers} workers × {seconds(node.service_time)}
                 </div>
                 {stats ? <NodeStats stats={stats} /> : <div className="node-meta">run to see results</div>}
@@ -196,24 +222,61 @@ function NodeStats({ stats }: { stats: StageResults }) {
   )
 }
 
+/**
+ * Every arrow in the diagram, from the flows' call trees, cache misses, and
+ * topic subscribers. Calls between the same two nodes share one arrow, labelled
+ * with how many calls each request makes there and how often they happen.
+ */
 function collectEdges(config: GraphConfig): Edge[] {
-  const seen = new Map<string, Edge>()
-  const add = (e: Edge) => seen.set(`${e.from}>${e.to}>${e.kind}`, e)
+  const edges = new Map<string, Edge & { count: number; probabilities: Set<string> }>()
+  const add = (from: string, to: string, kind: EdgeKind, call: { repeat?: number; probability?: number }, extra?: string) => {
+    const key = `${from}>${to}>${kind}`
+    const e = edges.get(key) ?? { from, to, kind, labels: [], count: 0, probabilities: new Set<string>() }
+    e.count += call.repeat ?? 1
+    if ((call.probability ?? 1) < 1) e.probabilities.add(percent(call.probability!))
+    if (extra && !e.labels.includes(extra)) e.labels.push(extra)
+    edges.set(key, e)
+  }
+  const visited = new Set<string>()
+  const expandNode = (name: string) => {
+    // Caches and topics behave the same whoever calls them: draw their arrows once.
+    if (visited.has(name)) return
+    visited.add(name)
+    const node = config.nodes[name]
+    if (node?.type === 'cache' && node.backing) {
+      add(name, node.backing, 'sync', { probability: 1 - (node.hit_ratio ?? 0) }, 'on a miss')
+      expandNode(node.backing)
+    }
+    if (node?.type === 'topic') {
+      for (const sub of node.subscribers) {
+        add(name, sub.node, 'async', sub)
+        walk(sub)
+      }
+    }
+  }
   const walk = (call: CallSpec) => {
+    expandNode(call.node)
     for (const c of call.calls) {
-      add({ from: call.node, to: c.node, kind: 'sync' })
+      add(call.node, c.node, 'sync', c, call.parallel ? 'parallel' : undefined)
       walk(c)
     }
     for (const c of call.then) {
-      add({ from: call.node, to: c.node, kind: 'async' })
+      add(call.node, c.node, 'async', c)
       walk(c)
     }
   }
   for (const [name, flow] of Object.entries(config.flows)) {
-    add({ from: `flow:${name}`, to: flow.request.node, kind: 'sync' })
+    add(`flow:${name}`, flow.request.node, 'sync', flow.request)
     walk(flow.request)
   }
-  return [...seen.values()]
+  return [...edges.values()].map(({ count, probabilities, ...e }) => ({
+    ...e,
+    labels: [
+      ...(count > 1 && !e.from.startsWith('flow:') ? [`×${count}`] : []),
+      ...[...probabilities].map((p) => (e.labels.includes('on a miss') ? `${p} miss` : `${p} of the time`)),
+      ...e.labels.filter((l) => !(l === 'on a miss' && probabilities.size)),
+    ],
+  }))
 }
 
 /** Nodes grouped into columns by their longest distance from a flow, ordered to reduce crossing lines. */

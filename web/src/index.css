@@ -865,3 +865,14 @@ button.link.danger {
     grid-template-columns: 1fr;
   }
 }
+.edge-label {
+  font-size: 11px;
+  fill: var(--text-secondary);
+  paint-order: stroke;
+  stroke: var(--surface);
+  stroke-width: 3px;
+}
+.node-type {
+  color: var(--text-secondary);
+  font-weight: 500;
+}

@@ -176,6 +176,21 @@ Results include end-to-end latency (average, P50/P95/P99), throughput, and spike
 | Spike, then drain | Recovering from a burst; the width is the recovery time |
 | Hovering above zero | Near capacity; fragile under any increase |
 
+### Building blocks
+
+| In the file | What it models |
+|---|---|
+| a node with `workers`, `service_time` | a service, database, or worker pool: how many requests it handles at once, and how long each takes |
+| `calls` / `then` | calling another node and waiting for the answer / handing work on without waiting |
+| `timeout` | how long a caller (or, on a flow's `request`, the user) waits before giving up |
+| `repeat: 10` | the same call several times, e.g. one query per item (the "N+1 queries" problem) |
+| `probability: 0.2` | a call made only some of the time |
+| `parallel: true` | make all of a call's `calls` at once and wait for the slowest |
+| `type: cache` with `hit_ratio`, `backing` | a cache: misses fall through to the backing node |
+| `type: topic` with `subscribers` | a message broker: every subscriber gets a copy, asynchronously |
+
+[The news feed example](examples/news-feed/) uses all of them across four versions, each making one change: a cache for the N+1 profile lookups, parallel loading, and a topic so posting doesn't wait on timelines, search and notifications.
+
 ## How it works
 
 ArchSim is a **discrete-event simulator**: a virtual clock jumps between scheduled events (a job arrives, a job finishes), so an hour of traffic runs in milliseconds. The engine (`src/archsim/engine/`) is independent of the interfaces: the CLI and a FastAPI server (`src/archsim/api.py`) share the same Pydantic models, and the React + TypeScript UI (`web/`) talks to the API. Every component connects through a single `receive(job)` interface, so stages chain together from the same parts. Results are tested against hand-computed answers and queueing theory (M/M/1).
@@ -189,7 +204,7 @@ Current simplifications: a node's work happens before its downstream calls, queu
 - [x] Multi-stage pipelines with bottleneck detection
 - [x] Graphs: several flows sharing nodes, async fan-out, comparing versions of a design
 - [x] Synchronous calls, timeouts, and tracing a bottleneck to its cause
-- [ ] Caches, topics, fan-out options (`repeat`, `parallel`, `probability`)
+- [x] Caches, topics, and call options (`repeat`, `parallel`, `probability`)
 - [ ] Failure modeling: worker outages, retries, dead-letter queues
 - [ ] Requirement checks, e.g. "P95 latency under 5s"
 - [x] Web UI and API

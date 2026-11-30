@@ -145,14 +145,51 @@ NAME_PATTERN = r"^[A-Za-z0-9_-]+$"
 MAX_CALL_DEPTH = 10
 
 
-class Node(_Strict):
-    """A component: a FIFO queue in front of a pool of identical workers."""
+NodeType = Literal["service", "cache", "topic"]
 
-    workers: int = Field(ge=1, description="Number of parallel workers")
+# A topic is a message broker: publishing is cheap and it handles a lot at once.
+TOPIC_DEFAULTS = {"workers": 100, "service_time": 0.001}
+
+
+class Node(_Strict):
+    """A component: a FIFO queue in front of a pool of identical workers.
+
+    Every type is built from the same parts. A cache is a node whose calls
+    also call `backing` on a miss. A topic is a node whose calls are copied,
+    asynchronously, to every subscriber.
+    """
+
+    type: NodeType = Field("service", description="service, cache, or topic")
+    workers: int = Field(ge=1, description="Requests it handles at once, e.g. instances x threads, or DB connections")
     service_time: float = Field(gt=0, description="Average seconds of work per call")
     service: ServicePattern = Field(
         "exponential", description="exponential: random around service_time; constant: always service_time"
     )
+    hit_ratio: float | None = Field(None, ge=0, le=1, description="Cache only: share of lookups found in the cache")
+    backing: str | None = Field(None, description="Cache only: the node a miss falls through to, e.g. a database")
+    subscribers: list["CallSpec"] = Field(
+        default_factory=list, description="Topic only: each subscriber gets every message, asynchronously"
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _topic_defaults(cls, data: object) -> object:
+        if isinstance(data, dict) and data.get("type") == "topic":
+            return {**TOPIC_DEFAULTS, **data}
+        return data
+
+    @model_validator(mode="after")
+    def _check_type_fields(self) -> "Node":
+        if self.type == "cache":
+            if self.hit_ratio is None or self.backing is None:
+                raise ValueError("a cache needs hit_ratio and backing")
+        elif self.hit_ratio is not None or self.backing is not None:
+            raise ValueError("hit_ratio and backing only apply to type: cache")
+        if self.type == "topic" and not self.subscribers:
+            raise ValueError("a topic needs at least one subscriber")
+        if self.type != "topic" and self.subscribers:
+            raise ValueError("subscribers only apply to type: topic")
+        return self
 
 
 class CallSpec(_Strict):
@@ -169,9 +206,12 @@ class CallSpec(_Strict):
     timeout: float | None = Field(
         None, gt=0, description="Seconds the caller (or, on a flow's request, the client) waits before giving up"
     )
+    repeat: int = Field(1, ge=1, le=100, description="Make this call this many times")
+    probability: float = Field(1, gt=0, le=1, description="Make this call only this share of the time")
+    parallel: bool = Field(False, description="Make all of this call's sync `calls` at once, and wait for all of them")
 
     def walk(self):
-        """This call and every call below it."""
+        """This call and every call written below it (not cache misses or topic subscribers)."""
         yield self
         for child in [*self.calls, *self.then]:
             yield from child.walk()
@@ -184,14 +224,6 @@ class Flow(_Strict):
     arrivals: ArrivalPattern = Field("poisson", description="poisson: random; constant: evenly spaced")
     spikes: list[Spike] = Field(default_factory=list, description="Traffic spikes for this flow")
     request: CallSpec = Field(description="The first call each request makes")
-
-    @property
-    def calls_per_request(self) -> int:
-        return sum(1 for _ in self.request.walk())
-
-    @property
-    def has_async(self) -> bool:
-        return any(c.then for c in self.request.walk())
 
     @property
     def has_timeouts(self) -> bool:
@@ -215,7 +247,14 @@ class GraphConfig(_Strict):
         shared = set(self.nodes) & set(self.flows)
         if shared:
             raise ValueError(f"nodes and flows need different names, both use: {', '.join(sorted(shared))}")
+        for name, node in self.nodes.items():
+            if node.type == "cache" and node.backing not in self.nodes:
+                raise ValueError(f"cache '{name}': unknown backing node '{node.backing}'")
+            if node.backing == name:
+                raise ValueError(f"cache '{name}' can't be its own backing node")
         for flow_name, flow in self.flows.items():
+            if flow.request.probability < 1:
+                raise ValueError(f"{flow_name}: the first call always happens; remove its probability")
             self._check_call(flow.request, [flow_name], sync=True)  # the client waits for it
         return self
 
@@ -225,18 +264,55 @@ class GraphConfig(_Strict):
         if call.node not in self.nodes:
             raise ValueError(f"{where}: unknown node '{call.node}' (nodes: {', '.join(self.nodes)})")
         if len(path) - 1 > MAX_CALL_DEPTH:
-            raise ValueError(f"{where}: calls nest more than {MAX_CALL_DEPTH} deep")
+            raise ValueError(
+                f"{where}: calls nest more than {MAX_CALL_DEPTH} deep (check for caches or topics that lead in a circle)"
+            )
         if call.timeout is not None and not sync:
             raise ValueError(f"{where}: timeout only applies to calls someone waits for, not 'then' calls")
-        for child in call.calls:
+        if call.parallel and len(call.calls) + (self.nodes[call.node].type == "cache") < 2:
+            raise ValueError(f"{where}: parallel needs at least two sync calls")
+        for child in self.sync_calls(call):
             self._check_call(child, path, sync=True)
-        for child in call.then:
+        for child in self.async_calls(call):
             self._check_call(child, path, sync=False)
+
+    def sync_calls(self, call: CallSpec) -> list[CallSpec]:
+        """The calls a worker waits for: a cache's miss first, then the calls written in the file."""
+        node = self.nodes[call.node]
+        if node.type == "cache":
+            miss = CallSpec(node=node.backing, probability=round(1 - node.hit_ratio, 12))
+            return [miss, *call.calls] if node.hit_ratio < 1 else list(call.calls)
+        return list(call.calls)
+
+    def async_calls(self, call: CallSpec) -> list[CallSpec]:
+        """The calls handed on without waiting: `then`, plus a topic's subscribers."""
+        node = self.nodes[call.node]
+        return [*call.then, *(node.subscribers if node.type == "topic" else [])]
+
+    def walk(self, call: CallSpec):
+        """This call and every call below it, cache misses and topic subscribers included."""
+        yield call
+        for child in [*self.sync_calls(call), *self.async_calls(call)]:
+            yield from self.walk(child)
+
+    def has_async(self, flow: Flow) -> bool:
+        return any(self.async_calls(c) for c in self.walk(flow.request))
+
+    def calls_per_request(self, flow: Flow) -> float:
+        """Expected node visits per request, counting repeats, probabilities, misses and subscribers."""
+
+        def expected(call: CallSpec) -> float:
+            below = sum(expected(c) for c in [*self.sync_calls(call), *self.async_calls(call)])
+            return call.probability * call.repeat * (1 + below)
+
+        return expected(flow.request)
 
     @property
     def is_random(self) -> bool:
-        return any(f.arrivals != "constant" for f in self.flows.values()) or any(
-            n.service != "constant" for n in self.nodes.values()
+        return (
+            any(f.arrivals != "constant" for f in self.flows.values())
+            or any(n.service != "constant" or n.type == "cache" for n in self.nodes.values())
+            or any(c.probability < 1 for f in self.flows.values() for c in f.request.walk())
         )
 
     def with_seed(self, seed: int) -> "GraphConfig":
@@ -249,7 +325,7 @@ class GraphConfig(_Strict):
         total = 0.0
         for f in self.flows.values():
             peak = max([s.multiplier for s in f.spikes], default=1)
-            total += f.rate * self.duration * max(peak, 1) * f.calls_per_request
+            total += f.rate * self.duration * max(peak, 1) * self.calls_per_request(f)
         return total
 
     def node(self, name: str) -> Node:
@@ -257,6 +333,8 @@ class GraphConfig(_Strict):
             raise KeyError(f"no node named '{name}' (nodes: {', '.join(self.nodes)})")
         return self.nodes[name]
 
+
+Node.model_rebuild()  # subscribers refer to CallSpec, defined after Node
 
 AnyConfig = SimConfig | GraphConfig
 

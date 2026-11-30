@@ -6,6 +6,10 @@ own work, then makes its synchronous `calls` one at a time and stays occupied
 (blocked) while it waits for each response. Then it responds to its caller,
 and its `then` calls go on asynchronously: nobody waits for them.
 
+A call may be made only some of the time (`probability`). A worker can make
+its sync calls one at a time, or all at once and wait for every one
+(`parallel`).
+
 A sync call may have a timeout. When it expires, the caller gives up: its own
 call fails, and the failure travels up to the request. The abandoned call
 still runs to the end, so its work is wasted.
@@ -30,6 +34,8 @@ class CallPlan:
     calls: list["CallPlan"] = field(default_factory=list)  # sync, in order
     then: list["CallPlan"] = field(default_factory=list)  # async
     timeout: float | None = None  # how long the caller waits for this call
+    probability: float = 1.0  # share of the time this call is made at all
+    parallel: bool = False  # make all `calls` at once instead of one by one
 
 
 @dataclass
@@ -46,8 +52,8 @@ class Call:
     failed: bool = False  # a sync call below it timed out
     abandoned: bool = False  # its caller stopped waiting (timeout)
     on_response: Callable[["Call"], None] | None = None
-    waiting_on: "Call | None" = None
-    _wait_started: float = 0.0
+    pending: list[tuple["Call", float]] = field(default_factory=list)  # sync calls awaited, with when sent
+    todo: list[CallPlan] = field(default_factory=list)  # sync calls not yet sent
 
     @property
     def wait_time(self) -> float | None:
@@ -106,11 +112,14 @@ def send(
 class Node:
     """N identical workers pulling calls from one FIFO queue, one call each at a time."""
 
-    def __init__(self, sim: Simulation, name: str, size: int, rng: random.Random) -> None:
+    def __init__(
+        self, sim: Simulation, name: str, size: int, rng: random.Random, routing_rng: random.Random | None = None
+    ) -> None:
         self.sim = sim
         self.name = name
         self.size = size
-        self.rng = rng
+        self.rng = rng  # service times
+        self.routing_rng = routing_rng or random.Random(0)  # which `probability` calls happen
         self.busy = 0  # workers occupied: working or blocked
         self.blocked = 0  # workers waiting on a sync call
         self.blocked_on: dict[str, float] = {}  # node name -> seconds of waiting on it
@@ -136,41 +145,60 @@ class Node:
         self.busy += 1
         self.sim.schedule(call.plan.service_time.sample(self.rng), lambda: self._after_work(call))
 
+    def _chosen(self, plan: CallPlan) -> bool:
+        # Draw only for calls that might not happen, so adding one leaves other randomness alone.
+        return plan.probability >= 1 or self.routing_rng.random() < plan.probability
+
     def _after_work(self, call: Call) -> None:
         call.worked = self.sim.now
-        self._next_sync(call, 0)
-
-    def _next_sync(self, call: Call, index: int) -> None:
-        """Make sync call `index`, or respond once they're all done."""
-        if call.failed or index == len(call.plan.calls):
+        call.todo = [p for p in call.plan.calls if self._chosen(p)]
+        if not call.todo:
             self._finish(call)
             return
-        plan = call.plan.calls[index]
-        if index == 0:
-            self.blocked += 1
-        child = send(
-            self.sim, call.request, plan, parent=call,
-            on_response=lambda c: self._resume(call, c, index, timed_out=False),
-        )
-        call.waiting_on = child
-        call._wait_started = self.sim.now
-        if plan.timeout is not None:
-            self.sim.schedule(plan.timeout, lambda: self._resume(call, child, index, timed_out=True))
+        self.blocked += 1
+        self._send_sync(call)
 
-    def _resume(self, call: Call, child: Call, index: int, timed_out: bool) -> None:
-        """A sync call responded or timed out. Ignore whichever comes second."""
-        if call.waiting_on is not child:
+    def _send_sync(self, call: Call) -> None:
+        """Send the next sync call, or all of them at once when parallel."""
+        batch = call.todo if call.plan.parallel else call.todo[:1]
+        call.todo = [] if call.plan.parallel else call.todo[1:]
+        for plan in batch:
+            child = send(
+                self.sim, call.request, plan, parent=call,
+                on_response=lambda c: self._sync_done(call, c, timed_out=False),
+            )
+            call.pending.append((child, self.sim.now))
+            if plan.timeout is not None:
+                self.sim.schedule(plan.timeout, lambda c=child: self._sync_done(call, c, timed_out=True))
+
+    def _sync_done(self, call: Call, child: Call, timed_out: bool) -> None:
+        """A sync call responded or timed out. Whichever comes second is ignored."""
+        index = next((i for i, (c, _) in enumerate(call.pending) if c is child), None)
+        if index is None:
             return
-        call.waiting_on = None
-        name = child.plan.node.name
-        self.blocked_on[name] = self.blocked_on.get(name, 0.0) + self.sim.now - call._wait_started
+        _, sent = call.pending.pop(index)
+        self._record_wait(child, sent)
         if timed_out:
             child.abandoned = True
         if timed_out or child.failed:
             call.failed = True
-        if call.failed or index + 1 == len(call.plan.calls):
-            self.blocked -= 1
-        self._next_sync(call, index + 1)
+            # Stop waiting for anything else in flight: its work is now wasted.
+            for other, other_sent in call.pending:
+                self._record_wait(other, other_sent)
+                other.abandoned = True
+            call.pending.clear()
+            call.todo.clear()
+        if call.pending:
+            return  # parallel: still waiting for the others
+        if call.todo:
+            self._send_sync(call)
+            return
+        self.blocked -= 1
+        self._finish(call)
+
+    def _record_wait(self, child: Call, sent: float) -> None:
+        name = child.plan.node.name
+        self.blocked_on[name] = self.blocked_on.get(name, 0.0) + self.sim.now - sent
 
     def _finish(self, call: Call) -> None:
         call.finished = self.sim.now
@@ -185,7 +213,8 @@ class Node:
             call.on_response(call)
         if not call.failed:
             for child in call.plan.then:
-                send(self.sim, request, child)
+                if self._chosen(child):
+                    send(self.sim, request, child)
         request.outstanding -= 1
         if request.outstanding == 0:
             request.completed = self.sim.now

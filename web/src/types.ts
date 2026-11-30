@@ -31,9 +31,13 @@ export interface SimConfig {
 }
 
 export interface Node {
+  type: 'service' | 'cache' | 'topic'
   workers: number
   service_time: number
   service: ServicePattern
+  hit_ratio: number | null // cache only
+  backing: string | null // cache only: where misses go
+  subscribers: CallSpec[] // topic only
 }
 
 export interface CallSpec {
@@ -42,6 +46,9 @@ export interface CallSpec {
   calls: CallSpec[] // sync: the caller waits
   then: CallSpec[] // async: nobody waits
   timeout: number | null
+  repeat: number
+  probability: number
+  parallel: boolean // make all `calls` at once
 }
 
 export interface Flow {
@@ -156,6 +163,12 @@ export interface Example {
   config: AnyConfig // the first version
   versions: Version[]
 }
+
+/** Whether a bottleneck is worth flagging: something is busy, or waiting cascades. */
+export function isOverloaded(b: { utilization: number; chain: unknown[] }): boolean {
+  return b.utilization >= OVERLOADED || b.chain.length > 0
+}
+export const OVERLOADED = 0.7
 
 /** Facts every config has, whatever its format. */
 export function durationOf(config: AnyConfig): number {
