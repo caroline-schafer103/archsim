@@ -148,3 +148,14 @@ def test_api_simulates_graphs():
     results = res.json()["results"]
     assert [r["config"]["nodes"]["b"]["workers"] for r in results] == [1, 2]
     assert results[0]["flows"][0]["name"] == "f"
+
+
+def test_layout_is_kept_but_ignored_by_the_simulation():
+    nodes = {"a": constant_node(1, 0.1)}
+    flows = {"f": {"rate": 1, "arrivals": "constant", "request": {"node": "a"}}}
+    plain = run(graph(flows, nodes))
+    placed = GraphConfig.model_validate(
+        {"duration": 60, "seed": 1, "nodes": nodes, "flows": flows, "layout": {"a": [10, 20], "flow:f": [0, 0]}}
+    )
+    assert placed.layout["a"] == (10, 20)
+    assert run(placed).flow("f").avg_response_latency == plain.flow("f").avg_response_latency

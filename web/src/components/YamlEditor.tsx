@@ -3,17 +3,26 @@ export interface SourceVersion {
   text: string // YAML
 }
 
+import type { ReactNode } from 'react'
+
+export type SidebarTab = 'edit' | 'yaml'
+
 interface Props {
   versions: SourceVersion[]
   active: number
+  tab: SidebarTab
+  onTabChange: (tab: SidebarTab) => void
+  inspector: ReactNode // shown in the Edit tab
+  modified: boolean // differs from the example as shipped
+  onReset: () => void
   onSelect: (index: number) => void
   onChange: (index: number, text: string) => void
   onAdd: () => void // copies the active version
   onRemove: (index: number) => void
 }
 
-/** Versions of one design as YAML, one tab each. Every version runs, side by side. */
-export function YamlEditor({ versions, active, onSelect, onChange, onAdd, onRemove }: Props) {
+/** Versions of one design, one tab each, edited with the inspector or as YAML. Every version runs, side by side. */
+export function YamlEditor({ versions, active, onSelect, onChange, onAdd, onRemove, tab, onTabChange, inspector, modified, onReset }: Props) {
   const current = versions[active]
 
   // Tab indents instead of leaving the editor; YAML wants spaces.
@@ -49,11 +58,29 @@ export function YamlEditor({ versions, active, onSelect, onChange, onAdd, onRemo
           ))}
         </div>
         <p className="hint">
-          Each version runs side by side. <code>calls</code> wait for a response, <code>then</code> doesn't, and{' '}
-          <code>timeout</code> gives up after that many seconds.
+          Each version runs side by side. Changes are saved in this browser.
+          {modified && (
+            <>
+              {' '}
+              <button className="link" onClick={onReset}>
+                Reset to the original
+              </button>
+            </>
+          )}
         </p>
+        <div className="sidebar-tabs" role="tablist" aria-label="Edit with">
+          {(['edit', 'yaml'] as const).map((t) => (
+            <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? 'selected' : ''} onClick={() => onTabChange(t)}>
+              {t === 'edit' ? 'Edit' : 'YAML'}
+            </button>
+          ))}
+        </div>
       </section>
-      <section className="yaml-section">
+      {tab === 'edit' && <section className="inspector-section">{inspector}</section>}
+      {tab === 'yaml' && <section className="yaml-section">
+        <p className="hint">
+          <code>calls</code> wait for a response, <code>then</code> doesn't, and <code>timeout</code> gives up after that many seconds.
+        </p>
         <textarea
           className="yaml-text"
           aria-label={`YAML for ${current.id}`}
@@ -67,7 +94,7 @@ export function YamlEditor({ versions, active, onSelect, onChange, onAdd, onRemo
             Remove {current.id}
           </button>
         )}
-      </section>
+      </section>}
     </div>
   )
 }

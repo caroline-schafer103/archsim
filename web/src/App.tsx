@@ -1,12 +1,56 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { fetchExamples, simulate, simulateSources } from './api'
+import { Canvas, type Edit, type Selection } from './components/Canvas'
 import { Editor, type Compare } from './components/Editor'
-import { GraphDiagram } from './components/GraphDiagram'
+import { Inspector } from './components/Inspector'
 import { PipelineDiagram } from './components/PipelineDiagram'
 import { QueueCharts, SERIES } from './components/QueueCharts'
 import { ResultsTable, Summary } from './components/Results'
-import { YamlEditor, type SourceVersion } from './components/YamlEditor'
+import { YamlEditor, type SidebarTab, type SourceVersion } from './components/YamlEditor'
+import { editDesign, parseDesign } from './design/doc'
 import { isGraph, type Example, type SimConfig, type SimResults } from './types'
+
+// A design to start from scratch: one flow through two services.
+const BLANK_SOURCE = `# My design
+# Start here: add services, caches and topics with the buttons above the canvas,
+# then drag from one card to another to add calls.
+
+name: v1
+duration: 120           # seconds to simulate
+seed: 1
+
+nodes:
+  api: {workers: 20, service_time: 0.01}
+  db:  {workers: 10, service_time: 0.02}
+
+flows:
+  requests:
+    rate: 50            # per second
+    request:
+      node: api
+      calls:
+        - node: db
+`
+const BLANK: Example = {
+  id: 'blank',
+  title: 'Blank design',
+  description: 'Your own architecture. Add components, connect them, and run it.',
+  config: parseDesign(BLANK_SOURCE).config!,
+  versions: [{ id: 'v1', title: 'My design', description: '', source: BLANK_SOURCE, config: parseDesign(BLANK_SOURCE).config! }],
+}
+
+// Edited designs live in this browser, per example.
+const storageKey = (exampleId: string) => `archsim:design:${exampleId}`
+function loadSaved(exampleId: string): SourceVersion[] | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey(exampleId)) ?? 'null')
+    return Array.isArray(saved) && saved.every((v) => typeof v?.id === 'string' && typeof v?.text === 'string') ? saved : null
+  } catch {
+    return null
+  }
+}
+const original = (example: Example): SourceVersion[] => example.versions.map((v) => ({ id: v.id, text: v.source }))
+const same = (a: SourceVersion[], b: SourceVersion[]) => JSON.stringify(a) === JSON.stringify(b)
 
 // A comparison worth seeing when each example first loads.
 const STARTER_COMPARISONS: Record<string, Compare> = {
@@ -36,6 +80,8 @@ export default function App() {
   const [running, setRunning] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [stale, setStale] = useState(false)
+  const [selection, setSelection] = useState<Selection>(null)
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>('edit')
   const requestId = useRef(0)
 
   const run = useCallback(async (input: SimConfig | SourceVersion[], cmp: Compare) => {
@@ -62,11 +108,12 @@ export default function App() {
       setExampleId(example.id)
       setSelectedRun(run_)
       setResults(null)
+      setSelection(null)
       if (isGraph(example.config)) {
-        const versions = example.versions.map((v) => ({ id: v.id, text: v.source }))
+        const versions = loadSaved(example.id) ?? original(example)
         setConfig(null)
         setSources(versions)
-        setActiveVersion(0)
+        setActiveVersion(Math.min(run_, versions.length - 1))
         setCompare(NO_COMPARE)
         void run(versions, NO_COMPARE)
         return
@@ -83,6 +130,7 @@ export default function App() {
   useEffect(() => {
     fetchExamples()
       .then((list) => {
+        list = [...list, BLANK]
         setExamples(list)
         // ?example=web-shop opens that example directly.
         const wanted = new URLSearchParams(window.location.search).get('example') ?? DEFAULT_EXAMPLE
@@ -140,9 +188,40 @@ export default function App() {
   const example = examples.find((e) => e.id === exampleId)
   const selected = results?.[selectedRun] ?? null
   const graphMode = sources !== null
-  // The diagram follows the selected run; for graphs, the config comes back from the API.
-  const diagramGraph = graphMode ? (selected && isGraph(selected.config) ? selected.config : example && isGraph(example.config) ? example.config : null) : null
   const canRun = graphMode || config !== null
+
+  // The design being edited, parsed live from its YAML so the canvas follows every keystroke.
+  const activeText = sources?.[activeVersion]?.text ?? ''
+  const parsed = useMemo(() => (graphMode ? parseDesign(activeText) : null), [graphMode, activeText])
+  const modified = !!(sources && example && !same(sources, original(example)))
+
+  // Save edits in this browser; forget them when they match the original again.
+  useEffect(() => {
+    if (!sources || !example) return
+    if (same(sources, original(example))) localStorage.removeItem(storageKey(example.id))
+    else localStorage.setItem(storageKey(example.id), JSON.stringify(sources))
+  }, [sources, example])
+
+  // In graph mode a version tab and its run are one thing: picking either picks both.
+  const showVersion = (i: number) => {
+    setActiveVersion(i)
+    setSelectedRun(i)
+    setSelection(null)
+  }
+  const onEdit = (edit: Edit) => {
+    const cfg = parsed?.config
+    if (!cfg) return
+    updateSource(activeVersion, editDesign(activeText, (doc) => edit(doc, cfg)))
+  }
+  const resetDesign = () => {
+    if (!example) return
+    const versions = original(example)
+    setSources(versions)
+    setActiveVersion(0)
+    setSelectedRun(0)
+    setSelection(null)
+    void run(versions, NO_COMPARE)
+  }
 
   return (
     <div className="app">
@@ -192,10 +271,21 @@ export default function App() {
             <YamlEditor
               versions={sources}
               active={activeVersion}
-              onSelect={setActiveVersion}
+              onSelect={showVersion}
               onChange={updateSource}
               onAdd={addVersion}
               onRemove={removeVersion}
+              tab={sidebarTab}
+              onTabChange={setSidebarTab}
+              modified={modified}
+              onReset={resetDesign}
+              inspector={
+                parsed?.config ? (
+                  <Inspector config={parsed.config} selection={selection} onSelect={setSelection} onEdit={onEdit} />
+                ) : (
+                  <p className="hint">The YAML has a problem; fix it in the YAML tab to edit here again.</p>
+                )
+              }
             />
           )}
         </aside>
@@ -217,10 +307,10 @@ export default function App() {
             </div>
           )}
 
-          {(config || diagramGraph) && (
-            <section className={`panel${stale || running ? ' dimmed' : ''}`}>
+          {(config || graphMode) && (
+            <section className={`panel${(stale || running) && !graphMode ? ' dimmed' : ''}`}>
               <div className="panel-head">
-                <h2>Architecture</h2>
+                <h2>Architecture{graphMode && sources && sources.length > 1 ? `: ${sources[activeVersion]?.id}` : ''}</h2>
                 {results && results.length > 1 && (
                   <div className="run-picker" role="tablist" aria-label="Show run">
                     {results.map((r, k) => (
@@ -229,7 +319,7 @@ export default function App() {
                         role="tab"
                         aria-selected={k === selectedRun}
                         className={k === selectedRun ? 'selected' : ''}
-                        onClick={() => setSelectedRun(k)}
+                        onClick={() => (graphMode ? showVersion(k) : setSelectedRun(k))}
                       >
                         <span className="line-key" style={{ background: SERIES[k % SERIES.length] }} />
                         {r.config.name}
@@ -238,8 +328,26 @@ export default function App() {
                   </div>
                 )}
               </div>
-              {diagramGraph ? (
-                <GraphDiagram config={diagramGraph} result={selected} />
+              {graphMode ? (
+                parsed?.config ? (
+                  <Canvas
+                    config={parsed.config}
+                    result={stale ? null : (results?.[activeVersion] ?? null)}
+                    selection={selection}
+                    onSelect={(s) => {
+                      setSelection(s)
+                      if (s) setSidebarTab('edit')
+                    }}
+                    onEdit={onEdit}
+                  />
+                ) : (
+                  <div className="error" role="alert">
+                    <span className="badge critical">
+                      <span aria-hidden>✕</span> YAML
+                    </span>{' '}
+                    {parsed?.error} Fix it in the YAML tab.
+                  </div>
+                )
               ) : (
                 config && (
                   <PipelineDiagram
@@ -248,7 +356,12 @@ export default function App() {
                   />
                 )
               )}
-              {selected && <Summary result={selected} />}
+              {selected && (
+                <div className={stale || running ? 'dimmed' : ''}>
+                  {stale && graphMode && <p className="hint">The design changed since the last run. Run it again to update the results.</p>}
+                  <Summary result={selected} />
+                </div>
+              )}
             </section>
           )}
 

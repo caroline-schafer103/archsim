@@ -29,7 +29,7 @@ archsim serve
 archsim run examples/video-upload.yaml --chart chart.png
 ```
 
-The UI lets you pick an example, edit the workload and stages, compare worker counts, and see the pipeline, bottleneck, and per-stage queue charts update. Graph examples open as YAML, one tab per version of the design; copy a version, change it, and run them side by side. `?example=web-shop` opens an example directly. For frontend development, run `archsim serve --reload` and `npm run dev` (in `web/`) side by side; Vite proxies `/api` to the Python server.
+The UI lets you pick an example, edit the workload and stages, compare worker counts, and see the pipeline, bottleneck, and per-stage queue charts update. Graph examples open in a canvas editor, one tab per version of the design: add services, caches, topics and flows, drag from one card to another to add a call, and change anything in the inspector, or edit the YAML directly (both stay in sync, comments included). Copy a version, change it, and run them side by side. Edits are saved in your browser; "Blank design" starts from scratch. `?example=web-shop` opens an example directly. For frontend development, run `archsim serve --reload` and `npm run dev` (in `web/`) side by side; Vite proxies `/api` to the Python server.
 
 ## Describing an architecture
 
@@ -104,7 +104,7 @@ workers spend 95% of their busy time waiting on catalog; catalog spends 91% wait
 Warning (v1-no-index): 17160 of 49038 requests failed (35%: 17160 timeout).
 ```
 
-![ArchSim web UI comparing two versions of a web shop: db is the bottleneck, and api queues waiting on it](docs/web-shop-ui.png)
+![ArchSim canvas editor showing a web shop: db is the bottleneck, and api queues waiting on it](docs/web-shop-ui.png)
 
 A search query without an index nearly fills the database. During a sale, catalog workers wait on the database, api workers wait on catalog, and requests queue at the api until shoppers give up. Checkout fails too, though it barely uses the database, because it shares the api. The database still runs about 17,700 queries for shoppers who already left. v2 adds the index: no timeouts, and no bottleneck.
 
@@ -215,5 +215,6 @@ Current simplifications: a node's work happens before its downstream calls, queu
 - [x] Failure modeling: outages, bounded queues, errors, retries with backoff, circuit breakers, dead letters
 - [ ] Requirement checks, e.g. "P95 latency under 5s"
 - [x] Web UI and API
+- [x] Canvas editor for graph designs, with versions saved in the browser
 - [ ] Hosted live demo
 - [ ] Architecture recommendations

@@ -268,6 +268,10 @@ class GraphConfig(_Strict):
     seed: int | None = Field(None, description="Random seed; same seed gives identical runs")
     nodes: dict[str, Node] = Field(min_length=1)
     flows: dict[str, Flow] = Field(min_length=1)
+    layout: dict[str, tuple[float, float]] = Field(
+        default_factory=dict,
+        description="Where the canvas editor draws each node (and 'flow:<name>'); ignored by the simulation",
+    )
 
     @model_validator(mode="after")
     def _check_names_and_calls(self) -> "GraphConfig":

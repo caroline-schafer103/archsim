@@ -76,6 +76,7 @@ export interface GraphConfig {
   seed: number | null
   nodes: Record<string, Node>
   flows: Record<string, Flow>
+  layout?: Record<string, [number, number]> // canvas positions; 'flow:<name>' for flows
 }
 
 export type AnyConfig = SimConfig | GraphConfig

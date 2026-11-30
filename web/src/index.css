@@ -883,3 +883,256 @@ button.link.danger {
   font-weight: 600;
   color: var(--status-critical);
 }
+
+/* ---------- Canvas editor ---------- */
+.dimmed {
+  opacity: 0.55;
+}
+.canvas-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.canvas-toolbar button:not(.link) {
+  font-size: 12.5px;
+  padding: 4px 10px;
+}
+.toolbar-gap {
+  flex: 1;
+}
+.canvas {
+  height: 560px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+.react-flow {
+  --xy-background-color: var(--surface);
+  --xy-controls-button-background-color: var(--surface);
+  --xy-controls-button-color: var(--text-secondary);
+  --xy-controls-button-border-color: var(--border);
+  --xy-handle-background-color: var(--text-muted);
+  --xy-handle-border-color: var(--surface);
+}
+.react-flow .graph-node,
+.react-flow .graph-flow {
+  position: relative;
+  cursor: grab;
+}
+.react-flow .graph-node.selected,
+.react-flow .graph-flow.selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.react-flow .react-flow__handle {
+  width: 10px;
+  height: 10px;
+}
+.react-flow .react-flow__handle-right {
+  background: var(--accent);
+}
+.react-flow .edge {
+  fill: none;
+  stroke: var(--text-muted);
+  stroke-width: 1.5;
+}
+.react-flow .edge.async {
+  stroke-dasharray: 5 4;
+}
+.react-flow .edge.blame {
+  stroke: var(--status-serious);
+  stroke-width: 2.5;
+}
+.react-flow .edge.selected {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+.edge-label-html {
+  position: absolute;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--surface);
+  padding: 0 4px;
+  border-radius: 4px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* ---------- Dialog ---------- */
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgb(0 0 0 / 0.25);
+  display: grid;
+  place-items: center;
+  z-index: 50;
+}
+.dialog {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+  width: min(440px, 92vw);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.15);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dialog p {
+  margin: 0;
+}
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+.choice-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.check-row,
+.choice-row label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.check-row input,
+.choice-row input {
+  width: auto;
+}
+
+/* ---------- Sidebar tabs & inspector ---------- */
+.sidebar-tabs {
+  display: flex;
+  gap: 0;
+  margin-top: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-tabs button {
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: none;
+  padding: 6px 14px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.sidebar-tabs button.selected {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+.inspector-section {
+  padding: 14px 18px 24px;
+}
+.inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.inspector h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.inspector h4 {
+  margin: 0 0 6px;
+}
+.inspector .subsection {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.inspector .hint {
+  margin: 0;
+}
+.hint-list {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.field-error {
+  font-size: 11.5px;
+  color: var(--status-critical);
+}
+.row-line {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.danger-zone {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.call {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.call-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.call-row select {
+  width: auto;
+  min-width: 110px;
+}
+.call-kind {
+  font-weight: 700;
+  color: var(--text-muted);
+  width: 14px;
+  text-align: center;
+}
+.call-summary {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.call-options {
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-2);
+}
+.call-children {
+  margin-left: 10px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.call-add {
+  display: flex;
+  gap: 12px;
+  font-size: 12.5px;
+}
+.path-list {
+  margin: 0;
+  padding-left: 18px;
+}
+.path-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.react-flow__controls button {
+  padding: 4px;
+  border-radius: 0;
+  min-width: 0;
+}
+.react-flow .graph-node,
+.react-flow .graph-flow {
+  overflow: visible; /* keep the connection handles clickable */
+}
