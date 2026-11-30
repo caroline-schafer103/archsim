@@ -1,0 +1,49 @@
+# Web shop v1: one database, a slow search query
+# Shoppers search the catalog; a few check out. Every call below is
+# synchronous: each worker waits for the database before it can answer.
+# The search query has no index, so the database is nearly full, and a
+# traffic bump backs up the catalog, then the api, then checkout too.
+#
+#   browse:   api -> catalog -> db
+#   checkout: api -> orders -> (db, db) => email
+#
+# Compare with v2, which adds an index:
+#   archsim run examples/web-shop/v1.yaml examples/web-shop/v2.yaml
+
+name: v1-no-index
+duration: 300           # 5 minutes
+seed: 11
+
+nodes:
+  api:     {workers: 40, service_time: 0.005}
+  catalog: {workers: 20, service_time: 0.01}
+  orders:  {workers: 10, service_time: 0.02}
+  db:      {workers: 10, service_time: 0.01}   # workers = connection pool
+  email:   {workers: 4,  service_time: 0.2}
+
+flows:
+  browse:
+    rate: 150             # searches per second
+    spikes:
+      - {start: 100, duration: 60, multiplier: 1.3}   # a sale starts
+    request:
+      node: api
+      timeout: 5          # the shopper gives up after 5s
+      calls:
+        - node: catalog
+          calls:
+            - node: db
+              service_time: 0.06    # full table scan: no index
+
+  checkout:
+    rate: 5
+    request:
+      node: api
+      timeout: 5
+      calls:
+        - node: orders
+          calls:
+            - node: db    # reserve stock
+            - node: db    # save the order
+          then:
+            - node: email # confirmation, sent after the user gets a response

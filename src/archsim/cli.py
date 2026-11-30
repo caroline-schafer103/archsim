@@ -25,7 +25,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from archsim.config import load_config, variations
-from archsim.models import AnyConfig, GraphConfig, SimConfig, SimResults, Spike
+from archsim.models import AnyConfig, Bottleneck, GraphConfig, SimConfig, SimResults, Spike
 from archsim.runner import compare
 
 # Warn when more than this share of events never finished.
@@ -54,9 +54,11 @@ GRAPH_SYSTEM_ROWS: list[Row] = [
 ]
 
 
-def _flow_rows(name: str, show_completion: bool) -> list[Row]:
-    rows: list[Row] = [
-        ("  Requests", lambda r: r.flow(name).generated),
+def _flow_rows(name: str, show_completion: bool, show_failed: bool) -> list[Row]:
+    rows: list[Row] = [("  Requests", lambda r: r.flow(name).generated)]
+    if show_failed:
+        rows.append(("  Failed (timeout)", lambda r: r.flow(name).failed))
+    rows += [
         ("  Avg response (s)", lambda r: r.flow(name).avg_response_latency),
         ("  P95 response (s)", lambda r: r.flow(name).p95_response_latency),
         ("  P99 response (s)", lambda r: r.flow(name).p99_response_latency),
@@ -70,8 +72,8 @@ def _flow_rows(name: str, show_completion: bool) -> list[Row]:
     return rows
 
 
-def _stage_rows(name: str) -> list[Row]:
-    return [
+def _stage_rows(name: str, show_waiting: bool = False, show_wasted: bool = False) -> list[Row]:
+    rows: list[Row] = [
         ("  Workers", lambda r: r.stage(name).workers),
         ("  Capacity (/s)", lambda r: r.stage(name).capacity),
         ("  Avg queue depth", lambda r: r.stage(name).avg_queue_depth),
@@ -79,6 +81,11 @@ def _stage_rows(name: str) -> list[Row]:
         ("  Avg wait (s)", lambda r: r.stage(name).avg_wait_time),
         ("  Utilization", lambda r: r.stage(name).utilization),
     ]
+    if show_waiting:
+        rows.append(("    waiting on calls", lambda r: r.stage(name).waiting_utilization))
+    if show_wasted:
+        rows.append(("  Wasted calls", lambda r: r.stage(name).wasted))
+    return rows
 
 
 def parse_spike(text: str) -> Spike:
@@ -125,10 +132,14 @@ def _sections(results: list[SimResults]) -> list[tuple[str | None, list[Row]]]:
         sections = [(None, list(GRAPH_SYSTEM_ROWS))]
         if has_spikes:
             sections[0][1].append(("Spike recovery (s)", lambda r: r.spike_recovery))
+        has_timeouts = any(f.has_timeouts for g in graphs for f in g.flows.values())
         for name in _ordered_union([[f.name for f in r.flows] for r in results]):
-            has_async = any(name in g.flows and g.flows[name].request.then for g in graphs)
-            sections.append((f"[flow {name}]", _flow_rows(name, has_async)))
-        sections += [(f"[node {name}]", _stage_rows(name)) for name in node_names]
+            flows = [g.flows[name] for g in graphs if name in g.flows]
+            has_async = any(f.has_async for f in flows)
+            sections.append((f"[flow {name}]", _flow_rows(name, has_async, any(f.has_timeouts for f in flows))))
+        for name in node_names:
+            waits = any(s.name == name and s.waiting_on for r in results for s in r.stages)
+            sections.append((f"[node {name}]", _stage_rows(name, waits, has_timeouts)))
     if len(node_names) > 1:
         sections.append((None, [("Bottleneck", lambda r: r.bottleneck.stage if r.bottleneck else "none")]))
     return sections
@@ -160,17 +171,35 @@ def print_notes(results: list[SimResults]) -> None:
     for r in results:
         b = r.bottleneck
         if len(r.stages) > 1 and b:
+            print(f"\n{bottleneck_sentence(r.config.name, b)}")
+        failed = sum(f.failed for f in r.flows)
+        if failed:
             print(
-                f"\nBottleneck ({r.config.name}): {b.stage} is {b.utilization:.0%} busy "
-                f"and accounts for {b.wait_share:.0%} of all time spent waiting in queues."
+                f"\nWarning ({r.config.name}): {failed} of {r.generated} requests timed out "
+                f"({failed / r.generated:.0%}). Latency figures cover successful requests only."
             )
-        unfinished = r.generated - r.completed
+        unfinished = r.generated - r.completed - failed
         if r.generated and unfinished / r.generated > UNFINISHED_WARNING_THRESHOLD:
             print(
                 f"\nWarning ({r.config.name}): {unfinished} of {r.generated} "
                 f"{'requests' if isinstance(r.config, GraphConfig) else 'events'} never finished. "
                 "Latency figures only cover completed events, so they understate the real delay."
             )
+
+
+def bottleneck_sentence(name: str, b: Bottleneck) -> str:
+    if not b.chain:
+        return (
+            f"Bottleneck ({name}): {b.stage} is {b.utilization:.0%} busy "
+            f"and accounts for {b.wait_share:.0%} of all time spent waiting in queues."
+        )
+    first = b.chain[0]
+    steps = [
+        f"{first.node} queues ({b.wait_share:.0%} of all queueing) because its workers spend "
+        f"{first.waiting_share:.0%} of their busy time waiting on {first.waits_on}"
+    ]
+    steps += [f"{s.node} spends {s.waiting_share:.0%} waiting on {s.waits_on}" for s in b.chain[1:]]
+    return f"Bottleneck ({name}): {b.stage}, {b.utilization:.0%} busy. " + "; ".join(steps) + "."
 
 
 def print_summary(configs: list[AnyConfig], vary: str | None, several_files: bool = False) -> None:
@@ -207,12 +236,13 @@ def _print_graph_summary(config: GraphConfig) -> None:
 
 
 def _call_path(call) -> str:
-    """A call tree as text, e.g. 'api => render => send' (=> is async)."""
-    if not call.then:
-        return call.node
-    children = [_call_path(c) for c in call.then]
-    rest = children[0] if len(children) == 1 else "[" + ", ".join(children) + "]"
-    return f"{call.node} => {rest}"
+    """A call tree as text, e.g. 'api -> db => email' (-> waits, => doesn't)."""
+    text = call.node
+    for arrow, children in (("->", call.calls), ("=>", call.then)):
+        if children:
+            parts = [_call_path(c) for c in children]
+            text += f" {arrow} " + (parts[0] if len(parts) == 1 else "(" + ", ".join(parts) + ")")
+    return text
 
 
 def _configs_from_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[SimConfig]:

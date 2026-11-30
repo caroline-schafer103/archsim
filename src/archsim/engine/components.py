@@ -1,8 +1,14 @@
 """Building blocks wired together into an architecture graph.
 
 A request arrives from a `Source` and makes a tree of calls. Each call visits
-one `Node` (a FIFO queue in front of a worker pool). When a call finishes,
-its `then` calls go on to their nodes asynchronously: nobody waits for them.
+one `Node` (a FIFO queue in front of a worker pool). A worker does the call's
+own work, then makes its synchronous `calls` one at a time and stays occupied
+(blocked) while it waits for each response. Then it responds to its caller,
+and its `then` calls go on asynchronously: nobody waits for them.
+
+A sync call may have a timeout. When it expires, the caller gives up: its own
+call fails, and the failure travels up to the request. The abandoned call
+still runs to the end, so its work is wasted.
 """
 
 import random
@@ -21,7 +27,9 @@ class CallPlan:
 
     node: "Node"
     service_time: Distribution
-    then: list["CallPlan"] = field(default_factory=list)
+    calls: list["CallPlan"] = field(default_factory=list)  # sync, in order
+    then: list["CallPlan"] = field(default_factory=list)  # async
+    timeout: float | None = None  # how long the caller waits for this call
 
 
 @dataclass
@@ -31,8 +39,15 @@ class Call:
     request: "Request"
     plan: CallPlan
     enqueued: float
+    parent: "Call | None" = None
     started: float | None = None
-    finished: float | None = None
+    worked: float | None = None  # own work done; sync calls begin
+    finished: float | None = None  # responded to its caller; worker freed
+    failed: bool = False  # a sync call below it timed out
+    abandoned: bool = False  # its caller stopped waiting (timeout)
+    on_response: Callable[["Call"], None] | None = None
+    waiting_on: "Call | None" = None
+    _wait_started: float = 0.0
 
     @property
     def wait_time(self) -> float | None:
@@ -50,8 +65,9 @@ class Request:
     id: int
     flow: str
     arrival_time: float
-    responded: float | None = None  # the first call finished
+    responded: float | None = None  # the first call responded
     completed: float | None = None  # every call, async ones included, finished
+    failed: bool = False  # the first call failed (a timeout somewhere below it)
     calls: list[Call] = field(default_factory=list)
     outstanding: int = 0  # calls sent but not yet finished
 
@@ -72,12 +88,19 @@ class Request:
         return sum(c.processing_time for c in self.calls if c.processing_time is not None)
 
 
-def send(sim: Simulation, request: Request, plan: CallPlan) -> None:
+def send(
+    sim: Simulation,
+    request: Request,
+    plan: CallPlan,
+    parent: Call | None = None,
+    on_response: Callable[[Call], None] | None = None,
+) -> Call:
     """Start a call: count it as outstanding and put it in its node's queue."""
     request.outstanding += 1
-    call = Call(request=request, plan=plan, enqueued=sim.now)
+    call = Call(request=request, plan=plan, enqueued=sim.now, parent=parent, on_response=on_response)
     request.calls.append(call)
     plan.node.receive(call)
+    return call
 
 
 class Node:
@@ -88,7 +111,10 @@ class Node:
         self.name = name
         self.size = size
         self.rng = rng
-        self.busy = 0
+        self.busy = 0  # workers occupied: working or blocked
+        self.blocked = 0  # workers waiting on a sync call
+        self.blocked_on: dict[str, float] = {}  # node name -> seconds of waiting on it
+        self.wasted = 0  # calls finished after their caller had given up
         self.calls: list[Call] = []  # every call that has entered this node
         self._queue: deque[Call] = deque()
         self.on_complete: Callable[[Request], None] | None = None
@@ -108,22 +134,74 @@ class Node:
     def _start(self, call: Call) -> None:
         call.started = self.sim.now
         self.busy += 1
-        self.sim.schedule(call.plan.service_time.sample(self.rng), lambda: self._finish(call))
+        self.sim.schedule(call.plan.service_time.sample(self.rng), lambda: self._after_work(call))
+
+    def _after_work(self, call: Call) -> None:
+        call.worked = self.sim.now
+        self._next_sync(call, 0)
+
+    def _next_sync(self, call: Call, index: int) -> None:
+        """Make sync call `index`, or respond once they're all done."""
+        if call.failed or index == len(call.plan.calls):
+            self._finish(call)
+            return
+        plan = call.plan.calls[index]
+        if index == 0:
+            self.blocked += 1
+        child = send(
+            self.sim, call.request, plan, parent=call,
+            on_response=lambda c: self._resume(call, c, index, timed_out=False),
+        )
+        call.waiting_on = child
+        call._wait_started = self.sim.now
+        if plan.timeout is not None:
+            self.sim.schedule(plan.timeout, lambda: self._resume(call, child, index, timed_out=True))
+
+    def _resume(self, call: Call, child: Call, index: int, timed_out: bool) -> None:
+        """A sync call responded or timed out. Ignore whichever comes second."""
+        if call.waiting_on is not child:
+            return
+        call.waiting_on = None
+        name = child.plan.node.name
+        self.blocked_on[name] = self.blocked_on.get(name, 0.0) + self.sim.now - call._wait_started
+        if timed_out:
+            child.abandoned = True
+        if timed_out or child.failed:
+            call.failed = True
+        if call.failed or index + 1 == len(call.plan.calls):
+            self.blocked -= 1
+        self._next_sync(call, index + 1)
 
     def _finish(self, call: Call) -> None:
         call.finished = self.sim.now
         self.busy -= 1
         request = call.request
-        if request.responded is None:
-            request.responded = self.sim.now  # the first call is the one the caller waits for
-        for child in call.plan.then:
-            send(self.sim, request, child)
+        if call.abandoned or _caller_gave_up(call):
+            self.wasted += 1
+        if call is request.calls[0]:  # the request's first call: what the client waits for
+            request.responded = self.sim.now
+            request.failed = request.failed or call.failed
+        if call.on_response:
+            call.on_response(call)
+        if not call.failed:
+            for child in call.plan.then:
+                send(self.sim, request, child)
         request.outstanding -= 1
         if request.outstanding == 0:
             request.completed = self.sim.now
             if self.on_complete:
                 self.on_complete(request)
         self.pull()
+
+
+def _caller_gave_up(call: Call) -> bool:
+    """Whether any sync caller above this call stopped waiting for it."""
+    parent = call.parent
+    while parent is not None:
+        if parent.abandoned:
+            return True
+        parent = parent.parent
+    return False
 
 
 class Source:
@@ -174,5 +252,13 @@ class Source:
     def _emit(self) -> None:
         request = Request(id=len(self.generated), flow=self.flow, arrival_time=self.sim.now)
         self.generated.append(request)
-        send(self.sim, request, self.plan)
+        call = send(self.sim, request, self.plan)
+        if self.plan.timeout is not None:
+            self.sim.schedule(self.plan.timeout, lambda: self._client_timeout(call))
         self._schedule_next()
+
+    def _client_timeout(self, call: Call) -> None:
+        """The client stops waiting. The system keeps working on the request."""
+        if call.finished is None:
+            call.abandoned = True
+            call.request.failed = True

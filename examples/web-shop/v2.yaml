@@ -1,0 +1,46 @@
+# Web shop v2: add an index to the search query
+# Same hardware as v1. The search query uses an index, so it takes 10ms
+# instead of 60ms, and the database has room to spare.
+#
+#   browse:   api -> catalog -> db
+#   checkout: api -> orders -> (db, db) => email
+#
+#   archsim run examples/web-shop/v1.yaml examples/web-shop/v2.yaml
+
+name: v2-index
+duration: 300
+seed: 11
+
+nodes:
+  api:     {workers: 40, service_time: 0.005}
+  catalog: {workers: 20, service_time: 0.01}
+  orders:  {workers: 10, service_time: 0.02}
+  db:      {workers: 10, service_time: 0.01}
+  email:   {workers: 4,  service_time: 0.2}
+
+flows:
+  browse:
+    rate: 150
+    spikes:
+      - {start: 100, duration: 60, multiplier: 1.3}
+    request:
+      node: api
+      timeout: 5
+      calls:
+        - node: catalog
+          calls:
+            - node: db
+              service_time: 0.01    # index lookup
+
+  checkout:
+    rate: 5
+    request:
+      node: api
+      timeout: 5
+      calls:
+        - node: orders
+          calls:
+            - node: db
+            - node: db
+          then:
+            - node: email

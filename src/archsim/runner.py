@@ -26,6 +26,7 @@ from archsim.engine import (
 )
 from archsim.models import (
     AnyConfig,
+    BlameStep,
     Bottleneck,
     CallSpec,
     FlowResults,
@@ -102,7 +103,13 @@ def run(config: AnyConfig) -> SimResults:
     def plan(call: CallSpec) -> CallPlan:
         spec = graph.nodes[call.node]
         mean = call.service_time if call.service_time is not None else spec.service_time
-        return CallPlan(built[call.node].node, _distribution(spec.service, mean), [plan(c) for c in call.then])
+        return CallPlan(
+            built[call.node].node,
+            _distribution(spec.service, mean),
+            calls=[plan(c) for c in call.calls],
+            then=[plan(c) for c in call.then],
+            timeout=call.timeout,
+        )
 
     # Each flow's arrivals use their own stream, so every config with the same
     # seed sees the same traffic, and comparisons are apples-to-apples.
@@ -127,6 +134,7 @@ def run(config: AnyConfig) -> SimResults:
 
     nodes = list(built.values())
     stages = [_node_results(b, graph, duration) for b in nodes]
+    completed = [r for r in completed if not r.failed]
     latencies = [r.completion_latency for r in completed]
     spikes = [s for f in graph.flows.values() for s in f.spikes]
 
@@ -148,18 +156,20 @@ def run(config: AnyConfig) -> SimResults:
         spike_recovery=[recovery_time(system.samples, s.start, s.end) for s in spikes],
         flows=[_flow_results(s, duration) for s in sources],
         stages=stages,
-        bottleneck=_bottleneck(nodes, stages),
+        bottleneck=_bottleneck(nodes, stages, duration),
         timeseries=_samples(system),
     )
 
 
 def _flow_results(source: Source, duration: float) -> FlowResults:
-    responses = [r.response_latency for r in source.generated if r.responded is not None]
-    completions = [r.completion_latency for r in source.generated if r.completed is not None]
+    ok = [r for r in source.generated if not r.failed]
+    responses = [r.response_latency for r in ok if r.responded is not None]
+    completions = [r.completion_latency for r in ok if r.completed is not None]
     return FlowResults(
         name=source.flow,
         generated=len(source.generated),
-        responded=len(responses),
+        responded=sum(1 for r in source.generated if r.responded is not None),
+        failed=sum(1 for r in source.generated if r.failed),
         completed=len(completions),
         avg_response_latency=_mean(responses),
         p50_response_latency=percentile(responses, 50),
@@ -188,22 +198,57 @@ def _node_results(b: _BuiltNode, graph: GraphConfig, duration: float) -> StageRe
         avg_wait_time=_mean([c.wait_time for c in calls if c.wait_time is not None]),
         avg_processing_time=_mean([c.processing_time for c in calls if c.processing_time is not None]),
         utilization=b.recorder.busy_area / (spec.workers * duration),
+        waiting_utilization=b.recorder.blocked_area / (spec.workers * duration),
+        waiting_on=_shares(b.node.blocked_on),
+        wasted=b.node.wasted,
         timeseries=_samples(b.recorder),
     )
 
 
-def _bottleneck(nodes: list[_BuiltNode], stages: list[StageResults]) -> Bottleneck | None:
-    """The node holding the most queued work over time.
+def _shares(seconds: dict[str, float]) -> dict[str, float]:
+    total = sum(seconds.values())
+    return {name: t / total for name, t in seconds.items()} if total > 0 else {}
 
-    By Little's law, the time-weighted queue depth is proportional to the
-    total time calls spend waiting there, so this is where waiting happens.
+
+# Below this time-weighted queue depth, all queues combined, nothing really
+# waits, so no node is called the bottleneck.
+MIN_QUEUEING = 0.01
+
+# A node is blamed on another when its workers spend more than this share of
+# their busy time waiting on sync calls.
+BLAME_THRESHOLD = 0.5
+
+
+def _bottleneck(nodes: list[_BuiltNode], stages: list[StageResults], duration: float) -> Bottleneck | None:
+    """Where work piles up, traced back to the node causing it.
+
+    Work piles up at the node holding the most queued work over time: by
+    Little's law, its time-weighted queue depth is proportional to the time
+    calls spend waiting there. But with sync calls, a node can queue only
+    because its workers are stuck waiting on a slower node downstream. So
+    while most of a node's busy time is waiting, follow the node it waits on
+    most, and blame the last one.
     """
     areas = [b.recorder.queue_area for b in nodes]
     total = sum(areas)
-    if total <= 1e-9:
+    if total <= 1e-9 or total / duration < MIN_QUEUEING:
         return None
     i = max(range(len(areas)), key=areas.__getitem__)
-    return Bottleneck(stage=stages[i].name, utilization=stages[i].utilization, wait_share=areas[i] / total)
+    by_name = {s.name: s for s in stages}
+    current = stages[i]
+    chain: list[BlameStep] = []
+    seen = {current.name}
+    while current.utilization > 0 and current.waiting_on:
+        waiting = current.waiting_utilization / current.utilization
+        if waiting <= BLAME_THRESHOLD:
+            break
+        target = max(current.waiting_on, key=current.waiting_on.__getitem__)
+        if target in seen:
+            break
+        chain.append(BlameStep(node=current.name, waits_on=target, waiting_share=waiting * current.waiting_on[target]))
+        seen.add(target)
+        current = by_name[target]
+    return Bottleneck(stage=current.name, utilization=current.utilization, wait_share=areas[i] / total, chain=chain)
 
 
 def compare(configs: list[AnyConfig]) -> list[SimResults]:

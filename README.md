@@ -77,6 +77,8 @@ flows:
     request: {node: campaigns, then: [{node: render, then: [{node: send}]}]}
 ```
 
+`calls` makes **synchronous** calls instead: the worker waits, still occupied, for each response. That's how one slow component backs up everything that calls it. `timeout` says how long a caller (or, on a flow's `request`, the client) waits before giving up. The abandoned work still runs, so ArchSim counts it as wasted.
+
 Give several files to compare versions of a design side by side:
 
 ```
@@ -89,7 +91,20 @@ $ archsim run examples/notifications/v1.yaml examples/notifications/v2.yaml
   P95 completion (s)             27.72                47.97
 ```
 
-When a campaign spikes, password resets wait behind 3,000 marketing emails. v2 splits the same 40 senders into 6 for password resets and 34 for marketing: resets stay fast, and marketing, which can afford to wait, absorbs the spike. Each flow reports **response** latency (until its first call finishes) and **completion** latency (until all its async work is done).
+When a campaign spikes, password resets wait behind 3,000 marketing emails. v2 splits the same 40 senders into 6 for password resets and 34 for marketing: resets stay fast, and marketing, which can afford to wait, absorbs the spike. Each flow reports **response** latency (until its first call responds) and **completion** latency (until all its async work is done).
+
+With synchronous calls, the place where work piles up is often not the cause. ArchSim follows the waiting to the node responsible ([web shop example](examples/web-shop/v1.yaml)):
+
+```
+$ archsim run examples/web-shop/v1.yaml examples/web-shop/v2.yaml
+
+Bottleneck (v1-no-index): db, 96% busy. api queues (97% of all queueing) because its
+workers spend 95% of their busy time waiting on catalog; catalog spends 91% waiting on db.
+
+Warning (v1-no-index): 17160 of 49038 requests timed out (35%).
+```
+
+A search query without an index nearly fills the database. During a sale, catalog workers wait on the database, api workers wait on catalog, and requests queue at the api until shoppers give up. Checkout fails too, though it barely uses the database, because it shares the api. The database still runs about 17,700 queries for shoppers who already left. v2 adds the index: no timeouts, and no bottleneck.
 
 ## Example: design YouTube's upload pipeline
 
@@ -163,7 +178,7 @@ Results include end-to-end latency (average, P50/P95/P99), throughput, and spike
 
 ArchSim is a **discrete-event simulator**: a virtual clock jumps between scheduled events (a job arrives, a job finishes), so an hour of traffic runs in milliseconds. The engine (`src/archsim/engine/`) is independent of the interfaces: the CLI and a FastAPI server (`src/archsim/api.py`) share the same Pydantic models, and the React + TypeScript UI (`web/`) talks to the API. Every component connects through a single `receive(job)` interface, so stages chain together from the same parts. Results are tested against hand-computed answers and queueing theory (M/M/1).
 
-Current simplifications: calls are asynchronous only (no caller waits on a response yet), queues are FIFO with unlimited capacity, workers never fail, and spikes are instant step changes. See [the design doc](docs/design/system-graph.md) for where this is heading.
+Current simplifications: a node's work happens before its downstream calls, queues are FIFO with unlimited capacity, workers never fail, there are no retries, and spikes are instant step changes. See [the design doc](docs/design/system-graph.md) for where this is heading.
 
 ## Roadmap
 
@@ -171,7 +186,8 @@ Current simplifications: calls are asynchronous only (no caller waits on a respo
 - [x] Random traffic, spikes and recovery time, latency percentiles
 - [x] Multi-stage pipelines with bottleneck detection
 - [x] Graphs: several flows sharing nodes, async fan-out, comparing versions of a design
-- [ ] Synchronous calls, timeouts, and tracing a bottleneck to its cause
+- [x] Synchronous calls, timeouts, and tracing a bottleneck to its cause
+- [ ] Caches, topics, fan-out options (`repeat`, `parallel`, `probability`)
 - [ ] Failure modeling: worker outages, retries, dead-letter queues
 - [ ] Requirement checks, e.g. "P95 latency under 5s"
 - [x] Web UI and API

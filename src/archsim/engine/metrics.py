@@ -57,14 +57,18 @@ class Recorder:
         self._last_time = 0.0
         self._last_depth = 0
         self._last_busy = 0
+        self._last_blocked = 0
         self.queue_area = 0.0  # integral of queue depth over time
         self.busy_area = 0.0  # integral of busy workers over time
+        self.blocked_area = 0.0  # integral of workers waiting on sync calls
         sim.observe(self._on_step)
 
     def _on_step(self, now: float) -> None:
         depth = sum(len(n) for n in self.nodes)
         busy = sum(n.busy for n in self.nodes)
+        blocked = sum(n.blocked for n in self.nodes)
         self._advance(now)
+        self._last_blocked = blocked
         self.max_queue_depth = max(self.max_queue_depth, depth)
         if (depth, busy) != (self._last_depth, self._last_busy):
             self.samples.append((now, depth, busy))
@@ -74,6 +78,7 @@ class Recorder:
         dt = now - self._last_time
         self.queue_area += self._last_depth * dt
         self.busy_area += self._last_busy * dt
+        self.blocked_area += self._last_blocked * dt
         self._last_time = now
 
     def finish(self, end: float) -> None:

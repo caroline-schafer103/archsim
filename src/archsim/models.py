@@ -160,15 +160,21 @@ class CallSpec(_Strict):
 
     node: str
     service_time: float | None = Field(None, gt=0, description="Override the node's service_time for this call")
+    calls: list["CallSpec"] = Field(
+        default_factory=list, description="Sync, in order: the worker waits for each response"
+    )
     then: list["CallSpec"] = Field(
-        default_factory=list, description="Async: sent after this call finishes; nobody waits for them"
+        default_factory=list, description="Async: sent after this call responds; nobody waits for them"
+    )
+    timeout: float | None = Field(
+        None, gt=0, description="Seconds the caller (or, on a flow's request, the client) waits before giving up"
     )
 
-    def walk(self, depth: int = 1):
-        """Yield (call, depth) for this call and everything below it."""
-        yield self, depth
-        for child in self.then:
-            yield from child.walk(depth + 1)
+    def walk(self):
+        """This call and every call below it."""
+        yield self
+        for child in [*self.calls, *self.then]:
+            yield from child.walk()
 
 
 class Flow(_Strict):
@@ -182,6 +188,14 @@ class Flow(_Strict):
     @property
     def calls_per_request(self) -> int:
         return sum(1 for _ in self.request.walk())
+
+    @property
+    def has_async(self) -> bool:
+        return any(c.then for c in self.request.walk())
+
+    @property
+    def has_timeouts(self) -> bool:
+        return any(c.timeout is not None for c in self.request.walk())
 
 
 class GraphConfig(_Strict):
@@ -202,17 +216,22 @@ class GraphConfig(_Strict):
         if shared:
             raise ValueError(f"nodes and flows need different names, both use: {', '.join(sorted(shared))}")
         for flow_name, flow in self.flows.items():
-            self._check_call(flow.request, [flow_name])
+            self._check_call(flow.request, [flow_name], sync=True)  # the client waits for it
         return self
 
-    def _check_call(self, call: CallSpec, path: list[str]) -> None:
+    def _check_call(self, call: CallSpec, path: list[str], sync: bool) -> None:
         path = [*path, call.node]
+        where = " > ".join(path)
         if call.node not in self.nodes:
-            raise ValueError(f"{' > '.join(path)}: unknown node '{call.node}' (nodes: {', '.join(self.nodes)})")
+            raise ValueError(f"{where}: unknown node '{call.node}' (nodes: {', '.join(self.nodes)})")
         if len(path) - 1 > MAX_CALL_DEPTH:
-            raise ValueError(f"{' > '.join(path)}: calls nest more than {MAX_CALL_DEPTH} deep")
+            raise ValueError(f"{where}: calls nest more than {MAX_CALL_DEPTH} deep")
+        if call.timeout is not None and not sync:
+            raise ValueError(f"{where}: timeout only applies to calls someone waits for, not 'then' calls")
+        for child in call.calls:
+            self._check_call(child, path, sync=True)
         for child in call.then:
-            self._check_call(child, path)
+            self._check_call(child, path, sync=False)
 
     @property
     def is_random(self) -> bool:
@@ -261,24 +280,44 @@ class StageResults(BaseModel):
     max_queue_depth: int
     avg_wait_time: float = Field(description="Queue wait at this stage, over events that started")
     avg_processing_time: float = Field(description="Over events this stage finished")
-    utilization: float = Field(description="Fraction of worker capacity in use")
+    utilization: float = Field(description="Fraction of worker capacity in use, working or waiting")
+    waiting_utilization: float = Field(
+        0.0, description="Fraction of worker capacity spent waiting on sync calls (part of utilization)"
+    )
+    waiting_on: dict[str, float] = Field(
+        default_factory=dict, description="Share of this node's waiting time spent on each downstream node"
+    )
+    wasted: int = Field(0, description="Calls finished after their caller had already given up (timeout)")
     timeseries: list[Sample]
 
 
+class BlameStep(BaseModel):
+    """A node whose workers spend most of their busy time waiting on another node."""
+
+    node: str
+    waits_on: str
+    waiting_share: float = Field(description="Fraction of this node's busy time spent waiting on `waits_on`")
+
+
 class Bottleneck(BaseModel):
-    stage: str
+    stage: str = Field(description="The node causing the waiting")
     utilization: float
-    wait_share: float = Field(description="Fraction of all queueing time spent at this stage")
+    wait_share: float = Field(description="Fraction of all queueing time spent at the node where work piles up")
+    chain: list[BlameStep] = Field(
+        default_factory=list,
+        description="From the node where work piles up to the cause; empty when they are the same node",
+    )
 
 
 class FlowResults(BaseModel):
-    """One flow's requests. Latencies are over requests that finished (seconds)."""
+    """One flow's requests. Latencies are over successful requests (seconds)."""
 
     name: str
     generated: int
-    responded: int = Field(description="Requests whose first call finished")
-    completed: int = Field(description="Requests whose every call, async ones included, finished")
-    avg_response_latency: float = Field(description="Arrival until the first call finished")
+    responded: int = Field(description="Requests whose first call responded, successfully or not")
+    failed: int = Field(description="Requests that timed out: the client, or a sync call below it, gave up")
+    completed: int = Field(description="Successful requests whose every call, async ones included, finished")
+    avg_response_latency: float = Field(description="Arrival until the first call responded")
     p50_response_latency: float
     p95_response_latency: float
     p99_response_latency: float
