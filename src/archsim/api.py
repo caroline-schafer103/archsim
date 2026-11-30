@@ -3,18 +3,20 @@
     archsim serve              # http://localhost:8000
 
 Reuses the same models and runner as the CLI: the request body is a
-`SimConfig` (the same shape as an architecture YAML file).
+`SimConfig` or `GraphConfig` (the same shape as an architecture YAML file),
+or the YAML texts themselves.
 """
 
 import random
 from pathlib import Path
 
+import yaml
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
-from archsim.config import load_config, variations
-from archsim.models import AnyConfig, Sample, SimConfig, SimResults
+from archsim.config import load_config, parse_config, variations
+from archsim.models import AnyConfig, Sample, SimResults
 from archsim.runner import compare
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,19 +29,31 @@ CHART_POINTS = 600  # timeseries are resampled to this many points per series
 
 
 class SimulateRequest(BaseModel):
-    config: AnyConfig
+    config: AnyConfig | None = Field(None, description="One architecture, as JSON")
     vary: str | None = Field(None, description="e.g. 'transcode.workers=150,200,250'")
+    sources: list[str] | None = Field(
+        None, description="Instead of `config`: architecture YAML texts, e.g. versions of a design, compared side by side"
+    )
 
 
 class SimulateResponse(BaseModel):
     results: list[SimResults]
 
 
+class Version(BaseModel):
+    id: str
+    title: str
+    description: str
+    source: str = Field(description="The YAML file, comments included")
+    config: AnyConfig
+
+
 class Example(BaseModel):
     id: str
     title: str
     description: str
-    config: SimConfig
+    config: AnyConfig = Field(description="The first version")
+    versions: list[Version] = Field(description="A pipeline file has one version; a folder holds a design's versions")
 
 
 app = FastAPI(title="ArchSim", description="Event-driven architecture simulator")
@@ -50,26 +64,83 @@ def health() -> dict:
     return {"status": "ok"}
 
 
+def _version(path: Path) -> Version:
+    config = load_config(path)
+    title, description = _header_comment(path)
+    return Version(
+        id=path.stem,
+        title=title or config.name,
+        description=description,
+        source=path.read_text(encoding="utf-8"),
+        config=config,
+    )
+
+
 @app.get("/api/examples")
 def examples() -> list[Example]:
+    """Pipeline files (examples/*.yaml) and designs with versions (examples/<design>/*.yaml)."""
     out = []
     for path in sorted(EXAMPLES_DIR.glob("*.yaml")):
-        config = load_config(path)
-        if not isinstance(config, SimConfig):
-            continue  # the UI edits pipelines only, for now
-        title, description = _header_comment(path)
-        out.append(Example(id=path.stem, title=title or config.name, description=description, config=config))
+        v = _version(path)
+        out.append(Example(id=v.id, title=v.title, description=v.description, config=v.config, versions=[v]))
+    for folder in sorted(p for p in EXAMPLES_DIR.iterdir() if p.is_dir()):
+        versions = [_version(p) for p in sorted(folder.glob("*.yaml"))]
+        if versions:
+            first = versions[0]
+            title = first.title.split(":")[0]  # "Web shop v1: one database" -> "Web shop v1"
+            title = title.rsplit(" v", 1)[0] if " v" in title else title
+            out.append(
+                Example(id=folder.name, title=title, description=first.description, config=first.config, versions=versions)
+            )
     return out
+
+
+def _parse_sources(sources: list[str]) -> list[AnyConfig]:
+    configs = []
+    for i, text in enumerate(sources, 1):
+        where = f"version {i}" if len(sources) > 1 else "file"
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            mark = getattr(e, "problem_mark", None)
+            line = f" at line {mark.line + 1}" if mark else ""
+            raise HTTPException(status_code=400, detail=f"{where}: invalid YAML{line}: {getattr(e, 'problem', e)}")
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail=f"{where}: expected a mapping with 'nodes' and 'flows'")
+        data.setdefault("name", f"v{i}")
+        try:
+            configs.append(parse_config(data))
+        except ValidationError as e:
+            raise HTTPException(status_code=400, detail=f"{where}: {_validation_message(e)}")
+    return configs
+
+
+def _validation_message(e: ValidationError) -> str:
+    parts = []
+    for err in e.errors():
+        path = " → ".join(str(p) for p in err["loc"])
+        msg = err["msg"].removeprefix("Value error, ")
+        parts.append(f"{path}: {msg}" if path else msg)
+    return "; ".join(parts)
 
 
 @app.post("/api/simulate")
 def simulate(req: SimulateRequest) -> SimulateResponse:
     # Sync endpoint: FastAPI runs it in a worker thread, so a long simulation
     # doesn't block other requests.
-    try:
-        configs = variations(req.config, req.vary)
-    except (ValueError, KeyError) as e:
-        raise HTTPException(status_code=400, detail=str(e).strip('"'))
+    if (req.config is None) == (req.sources is None):
+        raise HTTPException(status_code=400, detail="send either 'config' or 'sources'")
+    if req.sources is not None:
+        if not req.sources:
+            raise HTTPException(status_code=400, detail="'sources' is empty")
+        if req.vary:
+            raise HTTPException(status_code=400, detail="'vary' works with 'config', not 'sources'")
+        configs = _parse_sources(req.sources)
+    else:
+        try:
+            configs = variations(req.config, req.vary)
+        except (ValueError, KeyError) as e:
+            raise HTTPException(status_code=400, detail=str(e).strip('"'))
     _check_limits(configs)
 
     # One shared seed, so every run sees the same arrival stream.

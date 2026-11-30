@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { fetchExamples, simulate } from './api'
+import { fetchExamples, simulate, simulateSources } from './api'
 import { Editor, type Compare } from './components/Editor'
+import { GraphDiagram } from './components/GraphDiagram'
 import { PipelineDiagram } from './components/PipelineDiagram'
 import { QueueCharts, SERIES } from './components/QueueCharts'
 import { ResultsTable, Summary } from './components/Results'
-import type { Example, SimConfig, SimResults } from './types'
+import { YamlEditor, type SourceVersion } from './components/YamlEditor'
+import { isGraph, type Example, type SimConfig, type SimResults } from './types'
 
 // A comparison worth seeing when each example first loads.
 const STARTER_COMPARISONS: Record<string, Compare> = {
@@ -25,7 +27,9 @@ function varyString(compare: Compare): string | null {
 export default function App() {
   const [examples, setExamples] = useState<Example[]>([])
   const [exampleId, setExampleId] = useState<string>('')
-  const [config, setConfig] = useState<SimConfig | null>(null)
+  const [config, setConfig] = useState<SimConfig | null>(null) // pipelines: edited as a form
+  const [sources, setSources] = useState<SourceVersion[] | null>(null) // graphs: edited as YAML
+  const [activeVersion, setActiveVersion] = useState(0)
   const [compare, setCompare] = useState<Compare>(NO_COMPARE)
   const [results, setResults] = useState<SimResults[] | null>(null)
   const [selectedRun, setSelectedRun] = useState(0)
@@ -34,12 +38,14 @@ export default function App() {
   const [stale, setStale] = useState(false)
   const requestId = useRef(0)
 
-  const run = useCallback(async (cfg: SimConfig, cmp: Compare) => {
+  const run = useCallback(async (input: SimConfig | SourceVersion[], cmp: Compare) => {
     const id = ++requestId.current
     setRunning(true)
     setError(null)
     try {
-      const res = await simulate(cfg, varyString(cmp))
+      const res = Array.isArray(input)
+        ? await simulateSources(input.map((v) => v.text))
+        : await simulate(input, varyString(cmp))
       if (id !== requestId.current) return // a newer run started
       setResults(res)
       setSelectedRun((current) => (current < res.length ? current : 0))
@@ -53,11 +59,22 @@ export default function App() {
 
   const loadExample = useCallback(
     (example: Example) => {
-      const cmp = STARTER_COMPARISONS[example.id] ?? NO_COMPARE
       setExampleId(example.id)
+      setSelectedRun(0)
+      setResults(null)
+      if (isGraph(example.config)) {
+        const versions = example.versions.map((v) => ({ id: v.id, text: v.source }))
+        setConfig(null)
+        setSources(versions)
+        setActiveVersion(0)
+        setCompare(NO_COMPARE)
+        void run(versions, NO_COMPARE)
+        return
+      }
+      const cmp = STARTER_COMPARISONS[example.id] ?? NO_COMPARE
+      setSources(null)
       setConfig(example.config)
       setCompare(cmp)
-      setSelectedRun(0)
       void run(example.config, cmp)
     },
     [run],
@@ -67,7 +84,9 @@ export default function App() {
     fetchExamples()
       .then((list) => {
         setExamples(list)
-        const first = list.find((e) => e.id === DEFAULT_EXAMPLE) ?? list[0]
+        // ?example=web-shop opens that example directly.
+        const wanted = new URLSearchParams(window.location.search).get('example') ?? DEFAULT_EXAMPLE
+        const first = list.find((e) => e.id === wanted) ?? list.find((e) => e.id === DEFAULT_EXAMPLE) ?? list[0]
         if (first) loadExample(first)
       })
       .catch((e: Error) => setError(`${e.message}. Is the API running? Start it with: archsim serve`))
@@ -76,11 +95,13 @@ export default function App() {
   // Ctrl/Cmd + Enter runs the simulation from anywhere.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && config) void run(config, compare)
+      if (!(e.ctrlKey || e.metaKey) || e.key !== 'Enter') return
+      if (sources) void run(sources, compare)
+      else if (config) void run(config, compare)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [config, compare, run])
+  }, [config, sources, compare, run])
 
   const updateConfig = (next: SimConfig) => {
     setConfig(next)
@@ -91,8 +112,35 @@ export default function App() {
     setStale(true)
   }
 
+  const updateSource = (index: number, text: string) => {
+    setSources((current) => current && current.map((v, i) => (i === index ? { ...v, text } : v)))
+    setStale(true)
+  }
+  const addVersion = () => {
+    if (!sources) return
+    const ids = new Set(sources.map((v) => v.id))
+    let n = sources.length + 1
+    while (ids.has(`v${n}`)) n++
+    const id = `v${n}`
+    // Rename the copy so its column is labelled by its version.
+    const text = sources[activeVersion].text.replace(/^name:.*$/m, `name: ${id}`)
+    setSources([...sources, { id, text }])
+    setActiveVersion(sources.length)
+    setStale(true)
+  }
+  const removeVersion = (index: number) => {
+    if (!sources || sources.length < 2) return
+    setSources(sources.filter((_, i) => i !== index))
+    setActiveVersion(Math.max(0, Math.min(activeVersion, sources.length - 2)))
+    setStale(true)
+  }
+
   const example = examples.find((e) => e.id === exampleId)
   const selected = results?.[selectedRun] ?? null
+  const graphMode = sources !== null
+  // The diagram follows the selected run; for graphs, the config comes back from the API.
+  const diagramGraph = graphMode ? (selected && isGraph(selected.config) ? selected.config : example && isGraph(example.config) ? example.config : null) : null
+  const canRun = graphMode || config !== null
 
   return (
     <div className="app">
@@ -126,8 +174,8 @@ export default function App() {
           </label>
           <button
             className={`primary${stale ? ' attention' : ''}`}
-            disabled={!config || running}
-            onClick={() => config && void run(config, compare)}
+            disabled={!canRun || running}
+            onClick={() => (sources ? void run(sources, compare) : config && void run(config, compare))}
             title="Ctrl + Enter"
           >
             {running ? 'Running…' : stale ? 'Run again' : 'Run simulation'}
@@ -135,8 +183,20 @@ export default function App() {
         </div>
       </header>
 
-      <div className="layout">
-        <aside className="sidebar">{config && <Editor config={config} onChange={updateConfig} compare={compare} onCompareChange={updateCompare} />}</aside>
+      <div className={`layout${graphMode ? ' wide-sidebar' : ''}`}>
+        <aside className="sidebar">
+          {config && <Editor config={config} onChange={updateConfig} compare={compare} onCompareChange={updateCompare} />}
+          {sources && (
+            <YamlEditor
+              versions={sources}
+              active={activeVersion}
+              onSelect={setActiveVersion}
+              onChange={updateSource}
+              onAdd={addVersion}
+              onRemove={removeVersion}
+            />
+          )}
+        </aside>
 
         <main className="content">
           {example && (
@@ -155,7 +215,7 @@ export default function App() {
             </div>
           )}
 
-          {config && (
+          {(config || diagramGraph) && (
             <section className={`panel${stale || running ? ' dimmed' : ''}`}>
               <div className="panel-head">
                 <h2>Architecture</h2>
@@ -176,7 +236,16 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <PipelineDiagram config={selected && !stale ? selected.config : config} result={stale ? null : selected} />
+              {diagramGraph ? (
+                <GraphDiagram config={diagramGraph} result={selected} />
+              ) : (
+                config && (
+                  <PipelineDiagram
+                    config={selected && !stale && !isGraph(selected.config) ? selected.config : config}
+                    result={stale ? null : selected}
+                  />
+                )
+              )}
               {selected && <Summary result={selected} />}
             </section>
           )}
@@ -184,7 +253,7 @@ export default function App() {
           {results && (
             <section className={`panel${stale || running ? ' dimmed' : ''}`}>
               <div className="panel-head">
-                <h2>Queue depth by stage</h2>
+                <h2>Queue depth by {graphMode ? 'node' : 'stage'}</h2>
               </div>
               <QueueCharts results={results} />
             </section>

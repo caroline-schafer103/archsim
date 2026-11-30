@@ -703,3 +703,165 @@ input:disabled {
   padding-top: 14px !important;
   border-bottom: none !important;
 }
+
+/* ---------- Graph diagram ---------- */
+.graph-scroll {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+.graph-canvas {
+  position: relative;
+  margin: 4px 0;
+}
+.graph-edges {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+}
+.edge {
+  fill: none;
+  stroke: var(--text-muted);
+  stroke-width: 1.5;
+}
+.edge.async {
+  stroke-dasharray: 5 4;
+}
+.edge.blame {
+  stroke: var(--status-serious);
+  stroke-width: 2.5;
+}
+.graph-flow,
+.graph-node {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  overflow: hidden;
+}
+.graph-flow {
+  background: var(--surface-2);
+  justify-content: center;
+}
+.graph-node.bottleneck {
+  border-color: var(--status-serious);
+  box-shadow: 0 0 0 1px var(--status-serious);
+}
+.graph-node.piles-up {
+  border-color: var(--status-warning);
+}
+.flow-stat {
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.flow-stat.bad,
+.stat-line.bad strong {
+  color: var(--status-critical);
+}
+.graph-node .node-stats {
+  margin-top: 2px;
+  padding-top: 6px;
+  gap: 3px;
+}
+.meter-track {
+  display: flex;
+}
+.meter-fill.waiting {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--status-serious) 0 3px,
+    color-mix(in srgb, var(--status-serious) 55%, transparent) 3px 6px
+  );
+}
+.graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.graph-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.meter-key {
+  display: inline-block;
+  width: 14px;
+  height: 8px;
+  border-radius: 2px;
+}
+.meter-key.working {
+  background: var(--accent);
+}
+.meter-key.waiting {
+  background: var(--status-serious);
+}
+
+/* ---------- YAML editor ---------- */
+.yaml-editor {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.version-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+.version-tabs button {
+  font-size: 12.5px;
+  padding: 4px 12px;
+  color: var(--text-secondary);
+}
+.version-tabs button.selected {
+  border-color: var(--text-secondary);
+  color: var(--text);
+  font-weight: 600;
+  background: var(--surface-2);
+}
+.yaml-editor .hint code {
+  font-size: 12px;
+}
+.yaml-section {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+.yaml-text {
+  flex: 1;
+  min-height: 420px;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+}
+button.link.danger {
+  color: var(--status-critical);
+  align-self: flex-start;
+}
+.layout.wide-sidebar {
+  grid-template-columns: 480px minmax(0, 1fr);
+}
+@media (max-width: 960px) {
+  .layout.wide-sidebar {
+    grid-template-columns: 1fr;
+  }
+}

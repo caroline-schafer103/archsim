@@ -1,9 +1,10 @@
 import { count, decimal, percent, rate, seconds } from '../format'
-import type { SimResults } from '../types'
+import { isGraph, walkCalls, type Bottleneck, type GraphConfig, type SimResults } from '../types'
 import { SERIES } from './QueueCharts'
 
 /** Headline numbers for one run, plus a plain-English read of the bottleneck. */
 export function Summary({ result }: { result: SimResults }) {
+  if (isGraph(result.config)) return <GraphSummary result={result} />
   const unfinished = result.generated - result.completed
   const unfinishedShare = result.generated ? unfinished / result.generated : 0
   const recovery = result.spike_recovery
@@ -44,6 +45,82 @@ export function Summary({ result }: { result: SimResults }) {
   )
 }
 
+function GraphSummary({ result }: { result: SimResults }) {
+  const failed = result.flows.reduce((sum, f) => sum + f.failed, 0)
+  const slowest = [...result.flows].sort((a, b) => b.p95_response_latency - a.p95_response_latency)[0]
+  const recovery = result.spike_recovery
+  const worstRecovery = recovery.length ? (recovery.includes(null) ? null : Math.max(...(recovery as number[]))) : undefined
+  const b = result.bottleneck
+
+  return (
+    <div className="summary">
+      <div className="tiles">
+        {slowest && (
+          <Tile
+            label="Slowest flow, P95"
+            value={seconds(slowest.p95_response_latency)}
+            hint={`${slowest.name}, until it responds`}
+          />
+        )}
+        <Tile
+          label="Failed requests"
+          value={failed ? percent(failed / result.generated) : '0'}
+          hint={failed ? `${count(failed)} of ${count(result.generated)} timed out` : 'nothing timed out'}
+        />
+        {worstRecovery !== undefined && (
+          <Tile
+            label="Spike recovery"
+            value={seconds(worstRecovery)}
+            hint={worstRecovery === null ? 'still backed up at the end' : 'until queues are back to normal'}
+          />
+        )}
+        <Tile
+          label="Bottleneck"
+          value={b ? b.stage : 'None'}
+          hint={b ? (b.chain.length ? `work piles up at ${b.chain[0].node}` : `${percent(b.wait_share)} of all waiting`) : 'nothing had to wait'}
+        />
+      </div>
+
+      {b && <BottleneckInsight b={b} />}
+      {failed > 0 && (
+        <p className="warning">
+          <span className="badge warning">
+            <span aria-hidden>!</span> Timeouts
+          </span>{' '}
+          {count(failed)} of {count(result.generated)} requests timed out. Latency figures cover successful requests only,
+          and nodes kept working on the failed ones: see <em>wasted calls</em> below.
+        </p>
+      )}
+    </div>
+  )
+}
+
+/** The bottleneck in one sentence, following the waiting from where work piles up to its cause. */
+export function BottleneckInsight({ b }: { b: Bottleneck }) {
+  if (!b.chain.length) {
+    return (
+      <p className="insight">
+        <strong>{b.stage}</strong> is the bottleneck: it's {percent(b.utilization)} busy and accounts for{' '}
+        {percent(b.wait_share)} of all time spent waiting in queues.
+      </p>
+    )
+  }
+  const [first, ...rest] = b.chain
+  return (
+    <p className="insight">
+      <strong>{b.stage}</strong> is the bottleneck ({percent(b.utilization)} busy), though work piles up at{' '}
+      <strong>{first.node}</strong> ({percent(b.wait_share)} of all queueing). {first.node}'s workers spend{' '}
+      {percent(first.waiting_share)} of their busy time waiting on <strong>{first.waits_on}</strong>
+      {rest.map((s) => (
+        <span key={s.node}>
+          , and {s.node} spends {percent(s.waiting_share)} waiting on <strong>{s.waits_on}</strong>
+        </span>
+      ))}
+      .
+    </p>
+  )
+}
+
 function Tile({ label, value, hint }: { label: string; value: string; hint: string }) {
   return (
     <div className="tile">
@@ -59,6 +136,7 @@ type Row = [label: string, get: (r: SimResults) => string]
 /** Every metric for every run, side by side (also the accessible view of the charts). */
 export function ResultsTable({ results }: { results: SimResults[] }) {
   const config = results[0].config
+  if (isGraph(config)) return <Table results={results} sections={graphSections(results)} />
   const sections: [string | null, Row[]][] = [
     [
       null,
@@ -89,6 +167,72 @@ export function ResultsTable({ results }: { results: SimResults[] }) {
     ),
   ]
 
+  return <Table results={results} sections={sections} />
+}
+
+const MISSING = '—'
+
+/** Sections for graphs: overview, then one per flow and one per node. A run without that flow or node shows a dash. */
+function graphSections(results: SimResults[]): [string | null, Row[]][] {
+  const graphs = results.map((r) => r.config as GraphConfig)
+  const flowNames = [...new Set(results.flatMap((r) => r.flows.map((f) => f.name)))]
+  const nodeNames = [...new Set(results.flatMap((r) => r.stages.map((s) => s.name)))]
+  const hasTimeouts = graphs.some((g) => Object.values(g.flows).some((f) => walkCalls(f.request).some((c) => c.timeout != null)))
+  const fl = (name: string, get: (f: SimResults['flows'][number]) => string) => (r: SimResults) => {
+    const f = r.flows.find((x) => x.name === name)
+    return f ? get(f) : MISSING
+  }
+  const nd = (name: string, get: (s: SimResults['stages'][number]) => string) => (r: SimResults) => {
+    const s = r.stages.find((x) => x.name === name)
+    return s ? get(s) : MISSING
+  }
+
+  const overview: Row[] = [
+    ['Requests', (r) => count(r.generated)],
+    ['Completed', (r) => count(r.completed)],
+  ]
+  if (hasTimeouts) overview.push(['Failed', (r) => count(r.flows.reduce((sum, f) => sum + f.failed, 0))])
+  if (results.some((r) => r.spike_recovery.length)) overview.push(['Spike recovery', (r) => r.spike_recovery.map(seconds).join(', ')])
+  overview.push(['Bottleneck', (r) => r.bottleneck?.stage ?? 'none'])
+
+  return [
+    [null, overview],
+    ...flowNames.map((name): [string, Row[]] => {
+      const hasAsync = graphs.some((g) => g.flows[name] && walkCalls(g.flows[name].request).some((c) => c.then.length))
+      const rows: Row[] = [['Requests', fl(name, (f) => count(f.generated))]]
+      if (hasTimeouts) rows.push(['Failed', fl(name, (f) => count(f.failed))])
+      rows.push(
+        ['Avg response', fl(name, (f) => seconds(f.avg_response_latency))],
+        ['P95 response', fl(name, (f) => seconds(f.p95_response_latency))],
+        ['P99 response', fl(name, (f) => seconds(f.p99_response_latency))],
+      )
+      if (hasAsync) {
+        rows.push(
+          ['Avg completion', fl(name, (f) => seconds(f.avg_completion_latency))],
+          ['P95 completion', fl(name, (f) => seconds(f.p95_completion_latency))],
+        )
+      }
+      return [`Flow: ${name}`, rows]
+    }),
+    ...nodeNames.map((name): [string, Row[]] => {
+      const waits = results.some((r) => r.stages.some((s) => s.name === name && s.waiting_utilization > 0))
+      const rows: Row[] = [
+        ['Workers', nd(name, (s) => String(s.workers))],
+        ['Capacity', nd(name, (s) => rate(s.capacity))],
+        ['Busy', nd(name, (s) => percent(s.utilization))],
+      ]
+      if (waits) rows.push(['…waiting on calls', nd(name, (s) => percent(s.waiting_utilization))])
+      rows.push(
+        ['Avg wait', nd(name, (s) => seconds(s.avg_wait_time))],
+        ['Peak queue', nd(name, (s) => count(s.max_queue_depth))],
+      )
+      if (hasTimeouts) rows.push(['Wasted calls', nd(name, (s) => count(s.wasted))])
+      return [`Node: ${name}`, rows]
+    }),
+  ]
+}
+
+function Table({ results, sections }: { results: SimResults[]; sections: [string | null, Row[]][] }) {
   return (
     <div className="table-scroll">
       <table className="results-table">

@@ -1,5 +1,17 @@
 import type { Example, SimConfig, SimResults } from './types'
 
+/** Run architecture YAML texts (versions of a design) side by side. */
+export async function simulateSources(sources: string[]): Promise<SimResults[]> {
+  const res = await fetch('/api/simulate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sources }),
+  })
+  const body = await res.json().catch(() => null)
+  if (!res.ok) throw new Error(describeError(body, res.status))
+  return body.results
+}
+
 export async function fetchExamples(): Promise<Example[]> {
   const res = await fetch('/api/examples')
   if (!res.ok) throw new Error(`Couldn't load examples (${res.status})`)

@@ -229,7 +229,7 @@ Python discrete-event simulation handles roughly 0.5 to 1 million actions per se
 
 - **CLI:** `archsim run FILE [FILE ...]`. Several files compare side by side, one column each. This is the cheapest way to show "v1 vs v2 vs v3". `--vary` works on node and flow fields.
 - **API:** `/api/simulate` accepts both formats. Results add `flows`. Per-node results stay in the existing `stages` field (a pipeline's nodes are its stages) until the UI work in step 5 renames it. Top-level latency fields are completion latency over all requests, which for pipelines equals today's latency.
-- **UI:** unchanged until step 5. `/api/examples` lists only pipeline examples, because the UI edits pipelines only. Graph examples live in subfolders of `examples/`.
+- **UI:** pulled forward after step 2, in a small form. Graph examples (subfolders of `examples/`, one file per version) open as YAML, one tab per version, and all versions run side by side through `/api/simulate` with `sources`. Results show a read-only diagram (sync and async arrows, the blame chain highlighted), per-flow and per-node tables, and the bottleneck sentence. The canvas editor stays in step 5.
 
 ## Plan
 

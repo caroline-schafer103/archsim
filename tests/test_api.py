@@ -69,3 +69,35 @@ def test_resample_keeps_peaks():
     assert len(out) == 11
     assert max(s.queue_depth for s in out) == 50  # the brief spike survives
     assert out[-1].queue_depth == 0
+
+
+def test_graph_examples_come_with_their_versions():
+    examples = {e["id"]: e for e in client.get("/api/examples").json()}
+    shop = examples["web-shop"]
+    assert shop["title"] == "Web shop"
+    assert [v["id"] for v in shop["versions"]] == ["v1", "v2"]
+    assert shop["versions"][0]["source"].startswith("# Web shop v1")
+    assert len(examples["video-upload"]["versions"]) == 1
+
+
+def test_simulate_yaml_sources_side_by_side():
+    shop = next(e for e in client.get("/api/examples").json() if e["id"] == "notifications")
+    res = client.post("/api/simulate", json={"sources": [v["source"] for v in shop["versions"]]})
+    assert res.status_code == 200
+    results = res.json()["results"]
+    assert [r["config"]["name"] for r in results] == ["v1-shared-sender", "v2-separate-senders"]
+    assert results[0]["bottleneck"]["stage"] == "send"
+
+
+def test_bad_yaml_source_names_the_problem():
+    res = client.post("/api/simulate", json={"sources": ["nodes: [unclosed"]})
+    assert res.status_code == 400
+    assert "invalid YAML" in res.json()["detail"]
+    bad = "duration: 10\nnodes: {a: {workers: 1, service_time: 1}}\nflows: {f: {rate: 1, request: {node: b}}}"
+    res = client.post("/api/simulate", json={"sources": [bad]})
+    assert res.status_code == 400
+    assert "unknown node 'b'" in res.json()["detail"]
+
+
+def test_config_or_sources_required():
+    assert client.post("/api/simulate", json={}).status_code == 400

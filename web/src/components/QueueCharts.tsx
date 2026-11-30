@@ -10,7 +10,7 @@ import {
   type TooltipProps,
 } from 'recharts'
 import { clock, seconds } from '../format'
-import type { SimResults } from '../types'
+import { durationOf, spikesOf, type SimResults } from '../types'
 
 export const SERIES = Array.from({ length: 8 }, (_, i) => `var(--series-${i + 1})`)
 
@@ -18,12 +18,14 @@ interface Props {
   results: SimResults[]
 }
 
-/** Queue depth over time: one chart per stage (shared y-scale), one line per run. */
+/** Queue depth over time: one chart per stage or node (shared y-scale), one line per run. */
 export function QueueCharts({ results }: Props) {
   const config = results[0].config
-  const duration = config.workload.duration
-  const spikes = config.workload.spikes
+  const duration = Math.max(...results.map((r) => durationOf(r.config)))
+  const spikes = spikesOf(config)
   const multiRun = results.length > 1
+  // Versions of a design may have different nodes: chart every node any run has.
+  const names = [...new Set(results.flatMap((r) => r.stages.map((s) => s.name)))]
 
   // Shared y-scale so stages can be compared honestly.
   const yTicks = niceTicks(Math.max(1, ...results.flatMap((r) => r.stages.flatMap((s) => s.timeseries.map((p) => p.queue_depth)))))
@@ -32,33 +34,38 @@ export function QueueCharts({ results }: Props) {
   return (
     <div className="queue-charts">
       {multiRun && <Legend results={results} />}
-      {config.stages.map((stage) => {
-        const workerCounts = new Set(results.map((r) => r.config.stages.find((s) => s.name === stage.name)?.workers))
-        const workers = workerCounts.size > 1 ? 'workers vary by run' : `${stage.workers} workers${multiRun ? ' in every run' : ''}`
+      {names.map((name) => {
+        const present = results.map((r) => r.stages.find((s) => s.name === name))
+        const stage = present.find((s) => s !== undefined)!
+        const workerCounts = new Set(present.filter((s) => s).map((s) => s!.workers))
+        const inEvery = present.every((s) => s)
+        const workers =
+          workerCounts.size > 1
+            ? 'workers vary by run'
+            : `${stage.workers} workers${multiRun ? (inEvery ? ' in every run' : ` in ${present.filter((s) => s).length} of ${results.length} runs`) : ''}`
 
         // All series share the API's resampled time grid, so rows line up by index.
-        const base = results[0].stages.find((s) => s.name === stage.name)!.timeseries
-        const rows = base.map((p, i) => {
-          const row: Record<string, number> = { t: p.time }
-          results.forEach((r, k) => {
-            row[`r${k}`] = r.stages.find((s) => s.name === stage.name)!.timeseries[i]?.queue_depth ?? 0
+        const rows = stage.timeseries.map((p, i) => {
+          const row: Record<string, number | null> = { t: p.time }
+          present.forEach((s, k) => {
+            row[`r${k}`] = s ? (s.timeseries[i]?.queue_depth ?? 0) : null
           })
           return row
         })
 
         return (
-          <figure className="chart-card" key={stage.name}>
+          <figure className="chart-card" key={name}>
             <figcaption>
-              <strong>{stage.name}</strong>
+              <strong>{name}</strong>
               <span>
-                {workers} · {seconds(stage.service_time)} per event
+                {workers} · {seconds(stage.workers / stage.capacity)} per {isGraphRun(results) ? 'call' : 'event'}
               </span>
             </figcaption>
             <div className="chart-body">
               <ResponsiveContainer width="100%" height={180}>
                 <LineChart data={rows} syncId="queues" margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
                   <CartesianGrid vertical={false} stroke="var(--grid)" />
-                  {spikes.map((s, i) => (
+                  {spikes.map(({ spike: s, label }, i) => (
                     <ReferenceArea
                       key={i}
                       x1={s.start}
@@ -66,7 +73,7 @@ export function QueueCharts({ results }: Props) {
                       fill="var(--spike)"
                       fillOpacity={1}
                       ifOverflow="hidden"
-                      label={{ value: `${s.multiplier}× traffic`, position: 'insideTop', fill: 'var(--text-muted)', fontSize: 11 }}
+                      label={{ value: label, position: 'insideTop', fill: 'var(--text-muted)', fontSize: 11 }}
                     />
                   ))}
                   <XAxis
@@ -112,9 +119,16 @@ export function QueueCharts({ results }: Props) {
           </figure>
         )
       })}
-      <p className="chart-note">Events waiting in each stage's queue over simulated time (minutes:seconds). Hover to compare runs.</p>
+      <p className="chart-note">
+        {isGraphRun(results) ? "Calls waiting in each node's queue" : "Events waiting in each stage's queue"} over simulated
+        time (minutes:seconds). Hover to compare runs.
+      </p>
     </div>
   )
+}
+
+function isGraphRun(results: SimResults[]): boolean {
+  return 'nodes' in results[0].config
 }
 
 export function Legend({ results }: { results: SimResults[] }) {
@@ -135,7 +149,7 @@ function ChartTooltip({ active, payload, label, results }: TooltipProps<number, 
   return (
     <div className="tooltip">
       <div className="tooltip-head">t = {clock(Number(label))}</div>
-      {payload.map((p) => {
+      {payload.filter((p) => p.value != null).map((p) => {
         const k = Number(String(p.dataKey).slice(1))
         return (
           <div className="tooltip-row" key={k}>
