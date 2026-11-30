@@ -1,9 +1,10 @@
 """Command-line interface.
 
-Architecture file (any number of stages):
+Architecture files (pipelines or graphs of nodes and flows):
 
     archsim run examples/video-upload.yaml
     archsim run examples/video-upload.yaml --vary transcode.workers=150,200,250
+    archsim run examples/notifications/v1.yaml examples/notifications/v2.yaml
 
 Quick single-stage runs with flags:
 
@@ -24,7 +25,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from archsim.config import load_config, variations
-from archsim.models import SimConfig, SimResults, Spike
+from archsim.models import AnyConfig, GraphConfig, SimConfig, SimResults, Spike
 from archsim.runner import compare
 
 # Warn when more than this share of events never finished.
@@ -43,6 +44,30 @@ SYSTEM_ROWS: list[Row] = [
     ("P99 latency (s)", lambda r: r.p99_latency),
     ("Throughput (/s)", lambda r: r.throughput),
 ]
+
+
+GRAPH_SYSTEM_ROWS: list[Row] = [
+    ("Requests", lambda r: r.generated),
+    ("Completed", lambda r: r.completed),
+    ("Still queued", lambda r: r.in_queue_at_end),
+    ("In progress", lambda r: r.in_progress_at_end),
+]
+
+
+def _flow_rows(name: str, show_completion: bool) -> list[Row]:
+    rows: list[Row] = [
+        ("  Requests", lambda r: r.flow(name).generated),
+        ("  Avg response (s)", lambda r: r.flow(name).avg_response_latency),
+        ("  P95 response (s)", lambda r: r.flow(name).p95_response_latency),
+        ("  P99 response (s)", lambda r: r.flow(name).p99_response_latency),
+    ]
+    if show_completion:
+        rows += [
+            ("  Avg completion (s)", lambda r: r.flow(name).avg_completion_latency),
+            ("  P95 completion (s)", lambda r: r.flow(name).p95_completion_latency),
+            ("  P99 completion (s)", lambda r: r.flow(name).p99_completion_latency),
+        ]
+    return rows
 
 
 def _stage_rows(name: str) -> list[Row]:
@@ -75,22 +100,47 @@ def _fmt(value: object) -> str:
     return f"{value:.2f}" if isinstance(value, float) else str(value)
 
 
-def print_table(results: list[SimResults]) -> None:
-    config = results[0].config
-    sections: list[tuple[str | None, list[Row]]] = [(None, list(SYSTEM_ROWS))]
-    if config.workload.spikes:
-        sections[0][1].append(("Spike recovery (s)", lambda r: r.spike_recovery))
-    for stage in config.stages:
-        sections.append((f"[{stage.name}]", _stage_rows(stage.name)))
-    if len(config.stages) > 1:
-        sections.append((None, [("Bottleneck", lambda r: r.bottleneck.stage if r.bottleneck else "none")]))
+def _ordered_union(lists: list[list[str]]) -> list[str]:
+    return list(dict.fromkeys(name for names in lists for name in names))
 
+
+def _cell(get: Callable[[SimResults], object], r: SimResults) -> str:
+    try:
+        return _fmt(get(r))
+    except KeyError:
+        return "-"  # this configuration has no such node or flow
+
+
+def _sections(results: list[SimResults]) -> list[tuple[str | None, list[Row]]]:
+    graphs = [r.config for r in results if isinstance(r.config, GraphConfig)]
+    node_names = _ordered_union([[s.name for s in r.stages] for r in results])
+    has_spikes = any(r.spike_recovery for r in results)
+
+    if not graphs:  # pipelines: one flow, so system rows are that flow's rows
+        sections: list[tuple[str | None, list[Row]]] = [(None, list(SYSTEM_ROWS))]
+        if has_spikes:
+            sections[0][1].append(("Spike recovery (s)", lambda r: r.spike_recovery))
+        sections += [(f"[{name}]", _stage_rows(name)) for name in node_names]
+    else:
+        sections = [(None, list(GRAPH_SYSTEM_ROWS))]
+        if has_spikes:
+            sections[0][1].append(("Spike recovery (s)", lambda r: r.spike_recovery))
+        for name in _ordered_union([[f.name for f in r.flows] for r in results]):
+            has_async = any(name in g.flows and g.flows[name].request.then for g in graphs)
+            sections.append((f"[flow {name}]", _flow_rows(name, has_async)))
+        sections += [(f"[node {name}]", _stage_rows(name)) for name in node_names]
+    if len(node_names) > 1:
+        sections.append((None, [("Bottleneck", lambda r: r.bottleneck.stage if r.bottleneck else "none")]))
+    return sections
+
+
+def print_table(results: list[SimResults]) -> None:
     headers = [""] + [r.config.name for r in results]
     body: list[list[str] | str] = []
-    for title, rows in sections:
+    for title, rows in _sections(results):
         if title:
             body.append(title)
-        body.extend([label] + [_fmt(get(r)) for r in results] for label, get in rows)
+        body.extend([label] + [_cell(get, r) for r in results] for label, get in rows)
 
     table_rows = [row for row in body if isinstance(row, list)]
     widths = [max(len(row[i]) for row in [headers, *table_rows]) for i in range(len(headers))]
@@ -107,10 +157,9 @@ def print_table(results: list[SimResults]) -> None:
 
 
 def print_notes(results: list[SimResults]) -> None:
-    multi_stage = len(results[0].config.stages) > 1
     for r in results:
         b = r.bottleneck
-        if multi_stage and b:
+        if len(r.stages) > 1 and b:
             print(
                 f"\nBottleneck ({r.config.name}): {b.stage} is {b.utilization:.0%} busy "
                 f"and accounts for {b.wait_share:.0%} of all time spent waiting in queues."
@@ -118,12 +167,20 @@ def print_notes(results: list[SimResults]) -> None:
         unfinished = r.generated - r.completed
         if r.generated and unfinished / r.generated > UNFINISHED_WARNING_THRESHOLD:
             print(
-                f"\nWarning ({r.config.name}): {unfinished} of {r.generated} events never finished. "
+                f"\nWarning ({r.config.name}): {unfinished} of {r.generated} "
+                f"{'requests' if isinstance(r.config, GraphConfig) else 'events'} never finished. "
                 "Latency figures only cover completed events, so they understate the real delay."
             )
 
 
-def print_summary(config: SimConfig, vary: str | None) -> None:
+def print_summary(configs: list[AnyConfig], vary: str | None, several_files: bool = False) -> None:
+    config = configs[0]
+    comparing = vary.replace("=", " = ") if vary else ", ".join(c.name for c in configs) if several_files else None
+    if isinstance(config, GraphConfig):
+        if comparing:
+            print(f"Comparing: {comparing}")
+        _print_graph_summary(config)
+        return
     w = config.workload
     pipeline = " -> ".join(s.name for s in config.stages)
     line = f"Arrivals: {w.rate:g}/s {w.arrivals}"
@@ -131,12 +188,31 @@ def print_summary(config: SimConfig, vary: str | None) -> None:
         line += f" | Seed: {w.seed}"
     if len(config.stages) > 1:
         print(f"Pipeline: {pipeline}")
-    if vary:
-        print(f"Comparing: {vary.replace('=', ' = ')}")
+    if comparing:
+        print(f"Comparing: {comparing}")
     print(line)
     for s in w.spikes:
         print(f"Spike: {s.multiplier:g}x traffic from t={s.start:g}s to t={s.end:g}s")
     print()
+
+
+def _print_graph_summary(config: GraphConfig) -> None:
+    for name, flow in config.flows.items():
+        print(f"Flow {name}: {flow.rate:g}/s {flow.arrivals}, {_call_path(flow.request)}")
+        for s in flow.spikes:
+            print(f"  Spike: {s.multiplier:g}x traffic from t={s.start:g}s to t={s.end:g}s")
+    if config.is_random:
+        print(f"Seed: {config.seed}")
+    print()
+
+
+def _call_path(call) -> str:
+    """A call tree as text, e.g. 'api => render => send' (=> is async)."""
+    if not call.then:
+        return call.node
+    children = [_call_path(c) for c in call.then]
+    rest = children[0] if len(children) == 1 else "[" + ", ".join(children) + "]"
+    return f"{call.node} => {rest}"
 
 
 def _configs_from_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[SimConfig]:
@@ -158,31 +234,37 @@ def _configs_from_flags(args: argparse.Namespace, parser: argparse.ArgumentParse
     ]
 
 
-def _configs_from_file(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[SimConfig]:
+def _configs_from_files(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[AnyConfig]:
     flag_only = [f for f in ("rate", "workers", "service_time", "duration", "arrivals", "service") if getattr(args, f)]
     if flag_only:
         flags = ", ".join("--" + f.replace("_", "-") for f in flag_only)
         parser.error(f"{flags} can't be combined with an architecture file; edit the file or use --vary")
-    return variations(load_config(args.file), args.vary)
+    if args.vary and len(args.files) > 1:
+        parser.error("--vary works on one file; to compare several files, list them without --vary")
+    configs = [load_config(f) for f in args.files]
+    if args.spike and any(isinstance(c, GraphConfig) for c in configs):
+        parser.error("--spike only applies to pipelines; add spikes to a flow in the file instead")
+    return variations(configs[0], args.vary) if args.vary else configs
 
 
-def build_configs(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[SimConfig]:
-    if args.vary and not args.file:
+def build_configs(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[AnyConfig]:
+    if args.vary and not args.files:
         parser.error("--vary needs an architecture file (with flags, list several --workers instead)")
-    configs = _configs_from_file(args, parser) if args.file else _configs_from_flags(args, parser)
+    configs = _configs_from_files(args, parser) if args.files else _configs_from_flags(args, parser)
 
-    # Command-line overrides, then one shared seed so every configuration
-    # sees the same arrival stream.
-    workload_updates: dict = {}
     if args.spike:
-        workload_updates["spikes"] = args.spike
+        configs = [
+            c.model_copy(update={"workload": c.workload.model_copy(update={"spikes": args.spike})})
+            for c in configs
+        ]
+    # One shared seed so every configuration sees the same arrival stream.
     if args.seed is not None:
-        workload_updates["seed"] = args.seed
-    elif any(c.is_random and c.workload.seed is None for c in configs):
-        workload_updates["seed"] = random.randrange(2**31)
-    return [
-        c.model_copy(update={"workload": c.workload.model_copy(update=workload_updates)}) for c in configs
-    ]
+        seed = args.seed
+    elif any(c.is_random and c.seed is None for c in configs):
+        seed = random.randrange(2**31)
+    else:
+        return configs
+    return [c.with_seed(seed) for c in configs]
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -190,7 +272,9 @@ def main(argv: list[str] | None = None) -> None:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("run", help="Simulate an architecture")
-    p.add_argument("file", type=Path, nargs="?", help="Architecture YAML file (see examples/)")
+    p.add_argument(
+        "files", type=Path, nargs="*", metavar="FILE", help="Architecture YAML file(s); several files compare side by side"
+    )
     p.add_argument(
         "--vary",
         metavar="STAGE.FIELD=V1,V2,...",
@@ -243,7 +327,7 @@ def main(argv: list[str] | None = None) -> None:
 
     results = compare(configs)
 
-    print_summary(results[0].config, args.vary)
+    print_summary([r.config for r in results], args.vary, several_files=len(args.files) > 1)
     print_table(results)
     print_notes(results)
 

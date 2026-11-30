@@ -56,6 +56,41 @@ stages:
 
 Compare variations with `--vary`, e.g. `--vary transcode.workers=150,200,250` or `--vary workload.rate=2,3,4`.
 
+### Graphs: several kinds of traffic sharing components
+
+For anything beyond a straight pipeline, describe **nodes** (components, each a queue plus workers) and **flows** (kinds of traffic, each with its own rate and path through the nodes). `then` hands work on asynchronously: the caller doesn't wait for it. Here password resets and marketing email share one pool of senders ([full file](examples/notifications/v1.yaml)):
+
+```yaml
+nodes:
+  api:       {workers: 8, service_time: 0.02}
+  campaigns: {workers: 4, service_time: 0.005}
+  render:    {workers: 20, service_time: 0.05}
+  send:      {workers: 40, service_time: 0.4}
+
+flows:
+  password_reset:
+    rate: 5
+    request: {node: api, then: [{node: render, then: [{node: send}]}]}
+  marketing:
+    rate: 40
+    spikes: [{start: 120, duration: 120, multiplier: 3}]
+    request: {node: campaigns, then: [{node: render, then: [{node: send}]}]}
+```
+
+Give several files to compare versions of a design side by side:
+
+```
+$ archsim run examples/notifications/v1.yaml examples/notifications/v2.yaml
+
+                      v1-shared-sender  v2-separate-senders
+[flow password_reset]
+  P95 completion (s)             25.76                 1.27
+[flow marketing]
+  P95 completion (s)             27.72                47.97
+```
+
+When a campaign spikes, password resets wait behind 3,000 marketing emails. v2 splits the same 40 senders into 6 for password resets and 34 for marketing: resets stay fast, and marketing, which can afford to wait, absorbs the spike. Each flow reports **response** latency (until its first call finishes) and **completion** latency (until all its async work is done).
+
 ## Example: design YouTube's upload pipeline
 
 Uploads double for five minutes during a big creator event. Transcoding is the obvious bottleneck, so let's add workers:
@@ -128,14 +163,15 @@ Results include end-to-end latency (average, P50/P95/P99), throughput, and spike
 
 ArchSim is a **discrete-event simulator**: a virtual clock jumps between scheduled events (a job arrives, a job finishes), so an hour of traffic runs in milliseconds. The engine (`src/archsim/engine/`) is independent of the interfaces: the CLI and a FastAPI server (`src/archsim/api.py`) share the same Pydantic models, and the React + TypeScript UI (`web/`) talks to the API. Every component connects through a single `receive(job)` interface, so stages chain together from the same parts. Results are tested against hand-computed answers and queueing theory (M/M/1).
 
-Current simplifications: stages run in a straight line (no branching), queues are FIFO with unlimited capacity, workers never fail, and spikes are instant step changes.
+Current simplifications: calls are asynchronous only (no caller waits on a response yet), queues are FIFO with unlimited capacity, workers never fail, and spikes are instant step changes. See [the design doc](docs/design/system-graph.md) for where this is heading.
 
 ## Roadmap
 
 - [x] Side-by-side comparison, queue depth chart
 - [x] Random traffic, spikes and recovery time, latency percentiles
 - [x] Multi-stage pipelines with bottleneck detection
-- [ ] Branching architectures (fan-out, routing between services)
+- [x] Graphs: several flows sharing nodes, async fan-out, comparing versions of a design
+- [ ] Synchronous calls, timeouts, and tracing a bottleneck to its cause
 - [ ] Failure modeling: worker outages, retries, dead-letter queues
 - [ ] Requirement checks, e.g. "P95 latency under 5s"
 - [x] Web UI and API

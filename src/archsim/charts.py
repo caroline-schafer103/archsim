@@ -8,7 +8,7 @@ matplotlib.use("Agg")  # file output only; no GUI window
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.axes import Axes  # noqa: E402
 
-from archsim.models import SimResults  # noqa: E402
+from archsim.models import GraphConfig, SimResults, Spike  # noqa: E402
 
 # Categorical slots in fixed order (validated for colorblind separation).
 # Series beyond this many should be split into separate charts, not given new hues.
@@ -31,6 +31,11 @@ def _legend_label(r: SimResults) -> str:
 
 def _subtitle(results: list[SimResults]) -> str:
     config = results[0].config
+    if isinstance(config, GraphConfig):
+        parts = [f"{name}: {f.rate:g}/s ({f.arrivals})" for name, f in config.flows.items()]
+        if config.is_random:
+            parts.append(f"Seed: {config.seed}")
+        return "  ·  ".join(parts)
     w = config.workload
     parts = [f"Arrivals: {w.rate:g}/s ({w.arrivals})"]
     if len(config.stages) == 1:
@@ -83,7 +88,7 @@ def plot_queue_depth(results: list[SimResults], path: Path) -> None:
     if len(results) > len(SERIES_COLORS):
         raise ValueError(f"At most {len(SERIES_COLORS)} configurations per chart")
 
-    stage_names = [s.name for s in results[0].config.stages]
+    stage_names = list(dict.fromkeys(s.name for r in results for s in r.stages))
     multi_stage = len(stage_names) > 1
     has_legend = len(results) > 1
     header = HEADER_INCHES + (LEGEND_INCHES if has_legend else 0)
@@ -93,20 +98,26 @@ def plot_queue_depth(results: list[SimResults], path: Path) -> None:
         len(stage_names), 1, figsize=(9, height), dpi=150, facecolor=SURFACE, sharex=True, sharey=True, squeeze=False
     )
     axes = axes[:, 0]
-    end = max(r.config.workload.duration for r in results)
-    spikes = results[0].config.workload.spikes
+    end = max(r.config.duration for r in results)
+    is_graph = isinstance(results[0].config, GraphConfig)
+    # (spike, label): graphs say which flow spiked.
+    spikes: list[tuple[Spike, str]] = [
+        (s, f"{s.multiplier:g}x {name}" if is_graph else f"{s.multiplier:g}x traffic")
+        for name, f in results[0].config.to_graph().flows.items()
+        for s in f.spikes
+    ]
 
     for i, (ax, stage) in enumerate(zip(axes, stage_names)):
         _style(ax)
 
         # Shade spike windows so cause (more traffic) sits next to effect (backlog).
-        for spike in spikes:
+        for spike, label in spikes:
             ax.axvspan(spike.start, spike.end, color=SPIKE_FILL, zorder=0, linewidth=0)
             if i == 0:
                 ax.text(
                     (spike.start + spike.end) / 2,
                     0.98,
-                    f"{spike.multiplier:g}x traffic",
+                    label,
                     transform=ax.get_xaxis_transform(),
                     ha="center",
                     va="top",
@@ -115,6 +126,8 @@ def plot_queue_depth(results: list[SimResults], path: Path) -> None:
                 )
 
         for r, color in zip(results, SERIES_COLORS):
+            if stage not in {s.name for s in r.stages}:
+                continue  # this configuration has no such node
             series = r.stage(stage).timeseries
             # zorder/clip_on keep a line sitting at 0 visible on top of the axis.
             ax.step(
@@ -129,16 +142,18 @@ def plot_queue_depth(results: list[SimResults], path: Path) -> None:
             )
 
         if multi_stage:
-            spec = results[0].config.stage(stage)
+            present = [r.stage(stage) for r in results if stage in {s.name for s in r.stages}]
+            spec = present[0]
             # Say whether this stage changes between runs, so it's clear what
             # each legend entry means for this panel.
-            worker_counts = {r.config.stage(stage).workers for r in results}
+            worker_counts = {s.workers for s in present}
             workers = (
                 "workers vary by run" if len(worker_counts) > 1 else f"{spec.workers} workers in every run"
-                if len(results) > 1 else f"{spec.workers} workers"
+                if len(present) > 1 else f"{spec.workers} workers"
             )
+            service_time = spec.workers / spec.capacity
             ax.set_title(
-                f"{stage}  ·  {workers}  ·  {spec.service_time:g}s per event",
+                f"{stage}  ·  {workers}  ·  {service_time:g}s per event",
                 loc="left",
                 fontsize=10,
                 color=TEXT_PRIMARY,
@@ -151,14 +166,14 @@ def plot_queue_depth(results: list[SimResults], path: Path) -> None:
     for ax, stage in zip(axes, stage_names):
         _end_labels(
             ax, [(r.stage(stage).timeseries[-1].time, r.stage(stage).timeseries[-1].queue_depth, r.config.name)
-                 for r in results]
+                 for r in results if stage in {s.name for s in r.stages}]
         )
     axes[-1].set_xlabel("Simulated time (s)", color=TEXT_SECONDARY)
 
     # Reserve a fixed band at the top for the title, aligned with the plot edge.
     fig.tight_layout(rect=(0, 0, 1, 1 - header / height), h_pad=1.6)
     left = axes[0].get_position().x0
-    title = "Queue depth over time" + (" by stage" if multi_stage else "")
+    title = "Queue depth over time" + ((" by node" if is_graph else " by stage") if multi_stage else "")
     fig.text(left, 1 - 0.3 / height, title, fontsize=13, color=TEXT_PRIMARY, fontweight="bold", va="center")
     fig.text(left, 1 - 0.62 / height, _subtitle(results), fontsize=10, color=TEXT_SECONDARY, va="center")
 

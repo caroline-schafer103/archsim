@@ -5,9 +5,10 @@ can all reuse them directly for validation and JSON serialization. The shape
 of `SimConfig` is exactly the shape of an architecture YAML file.
 """
 
+import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ArrivalPattern = Literal["constant", "poisson"]
 ServicePattern = Literal["constant", "exponential"]
@@ -59,7 +60,11 @@ class Stage(_Strict):
 
 
 class SimConfig(_Strict):
-    """An architecture: a workload flowing through stages in order."""
+    """A pipeline: one workload flowing through stages in order.
+
+    Shorthand for the simplest graph: `to_graph()` turns it into one flow
+    named 'workload' whose stages hand work on with `then`.
+    """
 
     name: str = "baseline"
     workload: Workload
@@ -76,6 +81,30 @@ class SimConfig(_Strict):
     @property
     def is_random(self) -> bool:
         return self.workload.arrivals != "constant" or any(s.service != "constant" for s in self.stages)
+
+    @property
+    def duration(self) -> float:
+        return self.workload.duration
+
+    @property
+    def seed(self) -> int | None:
+        return self.workload.seed
+
+    def with_seed(self, seed: int) -> "SimConfig":
+        return self.model_copy(update={"workload": self.workload.model_copy(update={"seed": seed})})
+
+    def to_graph(self) -> "GraphConfig":
+        call: CallSpec | None = None
+        for s in reversed(self.stages):
+            call = CallSpec(node=s.name, then=[call] if call else [])
+        w = self.workload
+        return GraphConfig(
+            name=self.name,
+            duration=w.duration,
+            seed=w.seed,
+            nodes={s.name: Node(workers=s.workers, service_time=s.service_time, service=s.service) for s in self.stages},
+            flows={"workload": Flow(rate=w.rate, arrivals=w.arrivals, spikes=w.spikes, request=call)},
+        )
 
     def stage(self, name: str) -> Stage:
         for s in self.stages:
@@ -105,6 +134,112 @@ class SimConfig(_Strict):
             ),
             stages=[Stage(name="workers", workers=workers, service_time=service_time, service=service)],
         )
+
+    def expected_calls(self) -> float:
+        return self.to_graph().expected_calls()
+
+
+# --- Graph architectures: nodes (capacity) and flows (behavior) ---
+
+NAME_PATTERN = r"^[A-Za-z0-9_-]+$"
+MAX_CALL_DEPTH = 10
+
+
+class Node(_Strict):
+    """A component: a FIFO queue in front of a pool of identical workers."""
+
+    workers: int = Field(ge=1, description="Number of parallel workers")
+    service_time: float = Field(gt=0, description="Average seconds of work per call")
+    service: ServicePattern = Field(
+        "exponential", description="exponential: random around service_time; constant: always service_time"
+    )
+
+
+class CallSpec(_Strict):
+    """One visit to a node, and the work it hands on afterwards."""
+
+    node: str
+    service_time: float | None = Field(None, gt=0, description="Override the node's service_time for this call")
+    then: list["CallSpec"] = Field(
+        default_factory=list, description="Async: sent after this call finishes; nobody waits for them"
+    )
+
+    def walk(self, depth: int = 1):
+        """Yield (call, depth) for this call and everything below it."""
+        yield self, depth
+        for child in self.then:
+            yield from child.walk(depth + 1)
+
+
+class Flow(_Strict):
+    """A kind of traffic: how often requests arrive and what each one does."""
+
+    rate: float = Field(gt=0, description="Average requests per second")
+    arrivals: ArrivalPattern = Field("poisson", description="poisson: random; constant: evenly spaced")
+    spikes: list[Spike] = Field(default_factory=list, description="Traffic spikes for this flow")
+    request: CallSpec = Field(description="The first call each request makes")
+
+    @property
+    def calls_per_request(self) -> int:
+        return sum(1 for _ in self.request.walk())
+
+
+class GraphConfig(_Strict):
+    """An architecture: nodes provide capacity, flows describe traffic through them."""
+
+    name: str = "baseline"
+    duration: float = Field(gt=0, description="Simulated seconds to run")
+    seed: int | None = Field(None, description="Random seed; same seed gives identical runs")
+    nodes: dict[str, Node] = Field(min_length=1)
+    flows: dict[str, Flow] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check_names_and_calls(self) -> "GraphConfig":
+        for name in [*self.nodes, *self.flows]:
+            if not re.match(NAME_PATTERN, name):
+                raise ValueError(f"invalid name '{name}': use letters, digits, '-' and '_'")
+        shared = set(self.nodes) & set(self.flows)
+        if shared:
+            raise ValueError(f"nodes and flows need different names, both use: {', '.join(sorted(shared))}")
+        for flow_name, flow in self.flows.items():
+            self._check_call(flow.request, [flow_name])
+        return self
+
+    def _check_call(self, call: CallSpec, path: list[str]) -> None:
+        path = [*path, call.node]
+        if call.node not in self.nodes:
+            raise ValueError(f"{' > '.join(path)}: unknown node '{call.node}' (nodes: {', '.join(self.nodes)})")
+        if len(path) - 1 > MAX_CALL_DEPTH:
+            raise ValueError(f"{' > '.join(path)}: calls nest more than {MAX_CALL_DEPTH} deep")
+        for child in call.then:
+            self._check_call(child, path)
+
+    @property
+    def is_random(self) -> bool:
+        return any(f.arrivals != "constant" for f in self.flows.values()) or any(
+            n.service != "constant" for n in self.nodes.values()
+        )
+
+    def with_seed(self, seed: int) -> "GraphConfig":
+        return self.model_copy(update={"seed": seed})
+
+    def to_graph(self) -> "GraphConfig":
+        return self
+
+    def expected_calls(self) -> float:
+        total = 0.0
+        for f in self.flows.values():
+            peak = max([s.multiplier for s in f.spikes], default=1)
+            total += f.rate * self.duration * max(peak, 1) * f.calls_per_request
+        return total
+
+    def node(self, name: str) -> Node:
+        if name not in self.nodes:
+            raise KeyError(f"no node named '{name}' (nodes: {', '.join(self.nodes)})")
+        return self.nodes[name]
+
+
+AnyConfig = SimConfig | GraphConfig
 
 
 class Sample(BaseModel):
@@ -136,8 +271,26 @@ class Bottleneck(BaseModel):
     wait_share: float = Field(description="Fraction of all queueing time spent at this stage")
 
 
+class FlowResults(BaseModel):
+    """One flow's requests. Latencies are over requests that finished (seconds)."""
+
+    name: str
+    generated: int
+    responded: int = Field(description="Requests whose first call finished")
+    completed: int = Field(description="Requests whose every call, async ones included, finished")
+    avg_response_latency: float = Field(description="Arrival until the first call finished")
+    p50_response_latency: float
+    p95_response_latency: float
+    p99_response_latency: float
+    avg_completion_latency: float = Field(description="Arrival until every call finished")
+    p50_completion_latency: float
+    p95_completion_latency: float
+    p99_completion_latency: float
+    throughput: float = Field(description="Completed requests per simulated second")
+
+
 class SimResults(BaseModel):
-    config: SimConfig
+    config: SimConfig | GraphConfig
 
     # End-to-end counts
     generated: int
@@ -164,10 +317,20 @@ class SimResults(BaseModel):
         "pre-spike level (None = never recovered during the run)"
     )
 
-    stages: list[StageResults]
+    flows: list[FlowResults] = Field(description="Per flow; a pipeline has one flow, 'workload'")
+    stages: list[StageResults] = Field(description="Per node (a pipeline's nodes are its stages)")
     bottleneck: Bottleneck | None = Field(description="Stage where most queueing happens; None if nothing waited")
 
     timeseries: list[Sample] = Field(description="All stages combined")
 
     def stage(self, name: str) -> StageResults:
-        return next(s for s in self.stages if s.name == name)
+        for s in self.stages:
+            if s.name == name:
+                return s
+        raise KeyError(name)
+
+    def flow(self, name: str) -> FlowResults:
+        for f in self.flows:
+            if f.name == name:
+                return f
+        raise KeyError(name)

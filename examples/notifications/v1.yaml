@@ -1,0 +1,41 @@
+# Notifications v1: one shared email sender
+# Password resets and marketing campaigns go through the same pool of email
+# senders. When a campaign spikes, password resets wait behind marketing mail.
+#
+#   api (password resets) ──┐
+#                           ├─> render ─> send
+#   campaigns (marketing) ──┘
+#
+# Compare with v2, which gives password resets their own senders:
+#   archsim run examples/notifications/v1.yaml examples/notifications/v2.yaml
+
+name: v1-shared-sender
+duration: 600           # 10 minutes
+seed: 7
+
+nodes:
+  api:       {workers: 8, service_time: 0.02}    # accept the request
+  campaigns: {workers: 4, service_time: 0.005}   # campaign scheduler
+  render:    {workers: 20, service_time: 0.05}   # fill in the email template
+  send:      {workers: 40, service_time: 0.4}    # call the email provider: 100 emails/s
+
+flows:
+  password_reset:
+    rate: 5             # requests per second
+    request:
+      node: api
+      then:             # async: the user gets a response, the email follows
+        - node: render
+          then:
+            - node: send
+
+  marketing:
+    rate: 40
+    spikes:
+      - {start: 120, duration: 120, multiplier: 3}   # a big campaign goes out
+    request:
+      node: campaigns
+      then:
+        - node: render
+          then:
+            - node: send

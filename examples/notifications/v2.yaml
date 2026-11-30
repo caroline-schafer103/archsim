@@ -1,0 +1,40 @@
+# Notifications v2: separate senders for password resets
+# Same 40 senders as v1, split in two: 6 for password resets, 34 for
+# marketing. A marketing spike can no longer delay a password reset.
+#
+#   api (password resets) ──> render ──> send_transactional
+#   campaigns (marketing) ──> render ──> send_marketing
+#
+#   archsim run examples/notifications/v1.yaml examples/notifications/v2.yaml
+
+name: v2-separate-senders
+duration: 600
+seed: 7
+
+nodes:
+  api:                {workers: 8, service_time: 0.02}
+  campaigns:          {workers: 4, service_time: 0.005}
+  render:             {workers: 20, service_time: 0.05}
+  send_transactional: {workers: 6, service_time: 0.4}    # 15 emails/s
+  send_marketing:     {workers: 34, service_time: 0.4}   # 85 emails/s
+
+flows:
+  password_reset:
+    rate: 5
+    request:
+      node: api
+      then:
+        - node: render
+          then:
+            - node: send_transactional
+
+  marketing:
+    rate: 40
+    spikes:
+      - {start: 120, duration: 120, multiplier: 3}
+    request:
+      node: campaigns
+      then:
+        - node: render
+          then:
+            - node: send_marketing
