@@ -147,6 +147,26 @@ MAX_CALL_DEPTH = 10
 
 NodeType = Literal["service", "cache", "topic"]
 
+
+class Outage(_Strict):
+    """A time window when a node has fewer workers, e.g. a crash or a bad deploy."""
+
+    start: float = Field(ge=0, description="Seconds into the simulation")
+    duration: float = Field(gt=0, description="Seconds it lasts")
+    workers: int = Field(0, ge=0, description="Workers still up during the outage (0 = fully down)")
+
+    @property
+    def end(self) -> float:
+        return self.start + self.duration
+
+
+class CircuitBreakerSpec(_Strict):
+    """Stop calling a failing node for a while, so callers fail fast instead of piling up."""
+
+    failure_rate: float = Field(0.5, gt=0, le=1, description="Open when this share of recent calls failed")
+    window: int = Field(20, ge=1, description="How many recent calls to judge by")
+    cooldown: float = Field(5, gt=0, description="Seconds to stay open before trying one call again")
+
 # A topic is a message broker: publishing is cheap and it handles a lot at once.
 TOPIC_DEFAULTS = {"workers": 100, "service_time": 0.001}
 
@@ -170,6 +190,11 @@ class Node(_Strict):
     subscribers: list["CallSpec"] = Field(
         default_factory=list, description="Topic only: each subscriber gets every message, asynchronously"
     )
+    queue_limit: int | None = Field(
+        None, ge=0, description="Reject calls (they fail at once) when this many are already waiting"
+    )
+    error_rate: float = Field(0, ge=0, le=1, description="Share of calls that fail after doing their work")
+    outages: list[Outage] = Field(default_factory=list, description="Windows with fewer workers")
 
     @model_validator(mode="before")
     @classmethod
@@ -209,6 +234,11 @@ class CallSpec(_Strict):
     repeat: int = Field(1, ge=1, le=100, description="Make this call this many times")
     probability: float = Field(1, gt=0, le=1, description="Make this call only this share of the time")
     parallel: bool = Field(False, description="Make all of this call's sync `calls` at once, and wait for all of them")
+    retries: int = Field(0, ge=0, le=10, description="Try again this many times after a failure or timeout")
+    backoff: float = Field(0, ge=0, description="Seconds before the first retry; doubles for each later one")
+    circuit_breaker: CircuitBreakerSpec | None = Field(
+        None, description="Sync calls only: stop sending while too many recent calls fail"
+    )
 
     def walk(self):
         """This call and every call written below it (not cache misses or topic subscribers)."""
@@ -248,6 +278,9 @@ class GraphConfig(_Strict):
         if shared:
             raise ValueError(f"nodes and flows need different names, both use: {', '.join(sorted(shared))}")
         for name, node in self.nodes.items():
+            for o in node.outages:
+                if o.workers >= node.workers:
+                    raise ValueError(f"node '{name}': an outage must leave fewer than its {node.workers} workers")
             if node.type == "cache" and node.backing not in self.nodes:
                 raise ValueError(f"cache '{name}': unknown backing node '{node.backing}'")
             if node.backing == name:
@@ -269,6 +302,8 @@ class GraphConfig(_Strict):
             )
         if call.timeout is not None and not sync:
             raise ValueError(f"{where}: timeout only applies to calls someone waits for, not 'then' calls")
+        if call.circuit_breaker is not None and (not sync or len(path) == 2):
+            raise ValueError(f"{where}: circuit_breaker only applies to sync calls between nodes")
         if call.parallel and len(call.calls) + (self.nodes[call.node].type == "cache") < 2:
             raise ValueError(f"{where}: parallel needs at least two sync calls")
         for child in self.sync_calls(call):
@@ -311,7 +346,7 @@ class GraphConfig(_Strict):
     def is_random(self) -> bool:
         return (
             any(f.arrivals != "constant" for f in self.flows.values())
-            or any(n.service != "constant" or n.type == "cache" for n in self.nodes.values())
+            or any(n.service != "constant" or n.type == "cache" or n.error_rate > 0 for n in self.nodes.values())
             or any(c.probability < 1 for f in self.flows.values() for c in f.request.walk())
         )
 
@@ -366,6 +401,10 @@ class StageResults(BaseModel):
         default_factory=dict, description="Share of this node's waiting time spent on each downstream node"
     )
     wasted: int = Field(0, description="Calls finished after their caller had already given up (timeout)")
+    rejected: int = Field(0, description="Calls turned away because the queue was full")
+    errors: int = Field(0, description="Calls failed by error_rate")
+    retries: int = Field(0, description="Calls received that were retries of a failed attempt")
+    short_circuited: int = Field(0, description="Calls a circuit breaker refused to send here")
     timeseries: list[Sample]
 
 
@@ -395,6 +434,11 @@ class FlowResults(BaseModel):
     responded: int = Field(description="Requests whose first call responded, successfully or not")
     failed: int = Field(description="Requests that timed out: the client, or a sync call below it, gave up")
     completed: int = Field(description="Successful requests whose every call, async ones included, finished")
+    failures: dict[str, int] = Field(
+        default_factory=dict, description="Failed requests by reason: timeout, rejected, error, circuit_open"
+    )
+    retried: int = Field(0, description="Requests the client sent more than once")
+    dead_lettered: int = Field(0, description="Async calls that failed after all their retries")
     avg_response_latency: float = Field(description="Arrival until the first call responded")
     p50_response_latency: float
     p95_response_latency: float

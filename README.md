@@ -101,7 +101,7 @@ $ archsim run examples/web-shop/v1.yaml examples/web-shop/v2.yaml
 Bottleneck (v1-no-index): db, 96% busy. api queues (97% of all queueing) because its
 workers spend 95% of their busy time waiting on catalog; catalog spends 91% waiting on db.
 
-Warning (v1-no-index): 17160 of 49038 requests timed out (35%).
+Warning (v1-no-index): 17160 of 49038 requests failed (35%: 17160 timeout).
 ```
 
 ![ArchSim web UI comparing two versions of a web shop: db is the bottleneck, and api queues waiting on it](docs/web-shop-ui.png)
@@ -188,14 +188,21 @@ Results include end-to-end latency (average, P50/P95/P99), throughput, and spike
 | `parallel: true` | make all of a call's `calls` at once and wait for the slowest |
 | `type: cache` with `hit_ratio`, `backing` | a cache: misses fall through to the backing node |
 | `type: topic` with `subscribers` | a message broker: every subscriber gets a copy, asynchronously |
+| `outages: [{start, duration, workers}]` | a crash or bad deploy: fewer workers (or none) for a while |
+| `queue_limit` | load shedding: calls fail at once when this many are already waiting |
+| `error_rate` | a share of calls that fail after doing their work |
+| `retries`, `backoff` | try a failed or timed-out call again, waiting `backoff` seconds (doubling) first; on a flow's `request`, the user retries |
+| `circuit_breaker` | stop calling a node while most recent calls to it fail, so callers fail fast |
 
-[The news feed example](examples/news-feed/) uses all of them across four versions, each making one change: a cache for the N+1 profile lookups, parallel loading, and a topic so posting doesn't wait on timelines, search and notifications.
+[The payments example](examples/payments/) shows a retry storm: a 30-second bank outage that never ends, because retries add load and the api's queue fills with checkouts whose shoppers already left. Shedding load at the api fixes it; backoff and a circuit breaker cut the wasted work further. Failures are broken down by reason (timed out, rejected, error, circuit open).
+
+[The news feed example](examples/news-feed/) uses the first set of building blocks across four versions, each making one change: a cache for the N+1 profile lookups, parallel loading, and a topic so posting doesn't wait on timelines, search and notifications.
 
 ## How it works
 
 ArchSim is a **discrete-event simulator**: a virtual clock jumps between scheduled events (a job arrives, a job finishes), so an hour of traffic runs in milliseconds. The engine (`src/archsim/engine/`) is independent of the interfaces: the CLI and a FastAPI server (`src/archsim/api.py`) share the same Pydantic models, and the React + TypeScript UI (`web/`) talks to the API. Every component connects through a single `receive(job)` interface, so stages chain together from the same parts. Results are tested against hand-computed answers and queueing theory (M/M/1).
 
-Current simplifications: a node's work happens before its downstream calls, queues are FIFO with unlimited capacity, workers never fail, there are no retries, and spikes are instant step changes. See [the design doc](docs/design/system-graph.md) for where this is heading.
+Current simplifications: a node's work happens before its downstream calls, queues are FIFO (unbounded unless you set `queue_limit`), requests don't carry deadlines (a node can't tell its caller already gave up), and spikes and outages are instant step changes. See [the design doc](docs/design/system-graph.md) for where this is heading.
 
 ## Roadmap
 
@@ -205,7 +212,7 @@ Current simplifications: a node's work happens before its downstream calls, queu
 - [x] Graphs: several flows sharing nodes, async fan-out, comparing versions of a design
 - [x] Synchronous calls, timeouts, and tracing a bottleneck to its cause
 - [x] Caches, topics, and call options (`repeat`, `parallel`, `probability`)
-- [ ] Failure modeling: worker outages, retries, dead-letter queues
+- [x] Failure modeling: outages, bounded queues, errors, retries with backoff, circuit breakers, dead letters
 - [ ] Requirement checks, e.g. "P95 latency under 5s"
 - [x] Web UI and API
 - [ ] Hosted live demo

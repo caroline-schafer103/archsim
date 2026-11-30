@@ -6,11 +6,13 @@ measurements into `SimResults`.
 """
 
 import random
+from collections import Counter
 from dataclasses import dataclass
 from statistics import fmean
 
 from archsim.engine import (
     CallPlan,
+    CircuitBreaker,
     Constant,
     Distribution,
     Exponential,
@@ -69,6 +71,9 @@ class _Streams:
             return random.Random(f"{self.seed}-service{suffix}")
         return random.Random(f"{self.seed}-service-{node}")
 
+    def errors(self, node: str) -> random.Random:
+        return random.Random(f"{self.seed}-errors-{node}")
+
     def routing(self, node: str) -> random.Random:
         return random.Random(f"{self.seed}-routing-{node}")
 
@@ -98,7 +103,14 @@ def run(config: AnyConfig) -> SimResults:
 
     built: dict[str, _BuiltNode] = {}
     for index, (name, spec) in enumerate(graph.nodes.items()):
-        node = Node(sim, name, spec.workers, streams.service(index, name), streams.routing(name))
+        node = Node(
+            sim, name, spec.workers, streams.service(index, name), streams.routing(name),
+            queue_limit=spec.queue_limit, error_rate=spec.error_rate, error_rng=streams.errors(name),
+        )
+        for outage in spec.outages:
+            sim.schedule_at(outage.start, lambda n=node, w=outage.workers: n.set_capacity(w))
+            if outage.end < duration:
+                sim.schedule_at(outage.end, lambda n=node, w=spec.workers: n.set_capacity(w))
         node.on_complete = completed.append
         built[name] = _BuiltNode(name, node, Recorder(sim, [node]))
     system = Recorder(sim, [b.node for b in built.values()])
@@ -114,6 +126,11 @@ def run(config: AnyConfig) -> SimResults:
             timeout=call.timeout,
             probability=call.probability,
             parallel=call.parallel,
+            retries=call.retries,
+            backoff=call.backoff,
+            breaker=(
+                CircuitBreaker(b.failure_rate, b.window, b.cooldown) if (b := call.circuit_breaker) else None
+            ),
         )
 
     def plans(calls: list[CallSpec]) -> list[CallPlan]:
@@ -179,6 +196,9 @@ def _flow_results(source: Source, duration: float) -> FlowResults:
         generated=len(source.generated),
         responded=sum(1 for r in source.generated if r.responded is not None),
         failed=sum(1 for r in source.generated if r.failed),
+        failures=dict(Counter(r.failure for r in source.generated if r.failed)),
+        retried=sum(1 for r in source.generated if r.attempts > 1),
+        dead_lettered=sum(r.dead_lettered for r in source.generated),
         completed=len(completions),
         avg_response_latency=_mean(responses),
         p50_response_latency=percentile(responses, 50),
@@ -210,6 +230,10 @@ def _node_results(b: _BuiltNode, graph: GraphConfig, duration: float) -> StageRe
         waiting_utilization=b.recorder.blocked_area / (spec.workers * duration),
         waiting_on=_shares(b.node.blocked_on),
         wasted=b.node.wasted,
+        rejected=b.node.rejected,
+        errors=b.node.errors,
+        retries=b.node.retries,
+        short_circuited=b.node.short_circuited,
         timeseries=_samples(b.recorder),
     )
 

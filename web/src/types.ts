@@ -38,6 +38,15 @@ export interface Node {
   hit_ratio: number | null // cache only
   backing: string | null // cache only: where misses go
   subscribers: CallSpec[] // topic only
+  queue_limit: number | null // reject calls when this many are waiting
+  error_rate: number
+  outages: Outage[]
+}
+
+export interface Outage {
+  start: number
+  duration: number
+  workers: number // still up during the outage
 }
 
 export interface CallSpec {
@@ -49,6 +58,9 @@ export interface CallSpec {
   repeat: number
   probability: number
   parallel: boolean // make all `calls` at once
+  retries: number
+  backoff: number
+  circuit_breaker: { failure_rate: number; window: number; cooldown: number } | null
 }
 
 export interface Flow {
@@ -93,6 +105,10 @@ export interface StageResults {
   waiting_utilization: number
   waiting_on: Record<string, number>
   wasted: number
+  rejected: number
+  errors: number
+  retries: number // calls received that were retries
+  short_circuited: number // calls a circuit breaker refused to send here
   timeseries: Sample[]
 }
 
@@ -102,6 +118,9 @@ export interface FlowResults {
   responded: number
   failed: number
   completed: number
+  failures: Record<string, number> // by reason: timeout, rejected, error, circuit_open
+  retried: number // requests the client sent more than once
+  dead_lettered: number
   avg_response_latency: number
   p50_response_latency: number
   p95_response_latency: number
@@ -165,8 +184,20 @@ export interface Example {
 }
 
 /** Whether a bottleneck is worth flagging: something is busy, or waiting cascades. */
-export function isOverloaded(b: { utilization: number; chain: unknown[] }): boolean {
-  return b.utilization >= OVERLOADED || b.chain.length > 0
+export function isOverloaded(b: { utilization: number; chain: unknown[] }, failures = 0): boolean {
+  // Failures mean something was overloaded at some point, even if it's calm on average.
+  return b.utilization >= OVERLOADED || b.chain.length > 0 || failures > 0
+}
+
+export const FAILURE_REASONS: Record<string, string> = {
+  timeout: 'timed out',
+  rejected: 'rejected (queue full)',
+  error: 'errors',
+  circuit_open: 'circuit open',
+}
+
+export function failedCount(r: { flows: { failed: number }[] }): number {
+  return r.flows.reduce((sum, f) => sum + f.failed, 0)
 }
 export const OVERLOADED = 0.7
 

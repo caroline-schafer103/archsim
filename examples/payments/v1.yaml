@@ -1,0 +1,39 @@
+# Payments v1: retries everywhere
+# Checkout charges the card through the bank's API. For 30 seconds the bank
+# loses most of its capacity. Payments retries a slow bank call 3 times, right
+# away, and shoppers retry a failed checkout twice. Every retry adds load
+# exactly when the bank can least handle it: a retry storm. Worse, the api's
+# queue fills with checkouts whose shoppers already gave up, so new ones wait
+# behind dead work, time out, and retry. The 30s outage never ends.
+#
+#   checkout: api -> payments -> bank
+#
+# Later versions fix it:
+#   archsim run examples/payments/v1.yaml examples/payments/v2.yaml examples/payments/v3.yaml
+
+name: v1-retry-storm
+duration: 240           # 4 minutes
+seed: 3
+
+nodes:
+  api:      {workers: 60, service_time: 0.005}
+  payments: {workers: 40, service_time: 0.01}
+  bank:
+    workers: 10
+    service_time: 0.1     # 100 charges/s when healthy
+    outages:
+      - {start: 60, duration: 30, workers: 2}   # down to 20 charges/s
+
+flows:
+  checkout:
+    rate: 60
+    request:
+      node: api
+      timeout: 4          # the shopper gives up after 4s...
+      retries: 2          # ...and clicks "Pay" again, twice at most
+      calls:
+        - node: payments
+          calls:
+            - node: bank
+              timeout: 1
+              retries: 3  # retry a slow or failed bank call, immediately

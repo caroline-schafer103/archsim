@@ -1,5 +1,14 @@
 import { count, decimal, percent, rate, seconds } from '../format'
-import { isGraph, isOverloaded, walkCalls, type Bottleneck, type GraphConfig, type SimResults } from '../types'
+import {
+  FAILURE_REASONS,
+  failedCount,
+  isGraph,
+  isOverloaded,
+  walkCalls,
+  type Bottleneck,
+  type GraphConfig,
+  type SimResults,
+} from '../types'
 import { SERIES } from './QueueCharts'
 
 /** Headline numbers for one run, plus a plain-English read of the bottleneck. */
@@ -46,7 +55,8 @@ export function Summary({ result }: { result: SimResults }) {
 }
 
 function GraphSummary({ result }: { result: SimResults }) {
-  const failed = result.flows.reduce((sum, f) => sum + f.failed, 0)
+  const failed = failedCount(result)
+  const reasons = failureReasons(result)
   const slowest = [...result.flows].sort((a, b) => b.p95_response_latency - a.p95_response_latency)[0]
   const recovery = result.spike_recovery
   const worstRecovery = recovery.length ? (recovery.includes(null) ? null : Math.max(...(recovery as number[]))) : undefined
@@ -65,7 +75,7 @@ function GraphSummary({ result }: { result: SimResults }) {
         <Tile
           label="Failed requests"
           value={failed ? percent(failed / result.generated) : '0'}
-          hint={failed ? `${count(failed)} of ${count(result.generated)} timed out` : 'nothing timed out'}
+          hint={failed ? `${count(failed)} of ${count(result.generated)}: ${reasons}` : 'nothing failed'}
         />
         {worstRecovery !== undefined && (
           <Tile
@@ -76,11 +86,11 @@ function GraphSummary({ result }: { result: SimResults }) {
         )}
         <Tile
           label="Bottleneck"
-          value={b && isOverloaded(b) ? b.stage : 'None'}
+          value={b && isOverloaded(b, failed) ? b.stage : 'None'}
           hint={
             !b
               ? 'nothing had to wait'
-              : !isOverloaded(b)
+              : !isOverloaded(b, failed)
                 ? `nothing overloaded; ${b.stage} is ${percent(b.utilization)} busy`
                 : b.chain.length
                   ? `work piles up at ${b.chain[0].node}`
@@ -89,14 +99,20 @@ function GraphSummary({ result }: { result: SimResults }) {
         />
       </div>
 
-      {b && <BottleneckInsight b={b} />}
+      {b && <BottleneckInsight b={b} failures={failed} />}
       {failed > 0 && (
         <p className="warning">
           <span className="badge warning">
-            <span aria-hidden>!</span> Timeouts
+            <span aria-hidden>!</span> Failures
           </span>{' '}
-          {count(failed)} of {count(result.generated)} requests timed out. Latency figures cover successful requests only,
-          and nodes kept working on the failed ones: see <em>wasted calls</em> below.
+          {count(failed)} of {count(result.generated)} requests failed ({reasons}). Latency figures cover successful
+          requests only.
+          {result.stages.some((s) => s.wasted) && (
+            <>
+              {' '}
+              Nodes kept working on requests whose callers had given up: see <em>wasted calls</em>.
+            </>
+          )}
         </p>
       )}
     </div>
@@ -104,8 +120,17 @@ function GraphSummary({ result }: { result: SimResults }) {
 }
 
 /** The bottleneck in one sentence, following the waiting from where work piles up to its cause. */
-export function BottleneckInsight({ b }: { b: Bottleneck }) {
-  if (!isOverloaded(b)) {
+function failureReasons(r: SimResults): string {
+  const totals: Record<string, number> = {}
+  for (const f of r.flows) for (const [k, n] of Object.entries(f.failures)) totals[k] = (totals[k] ?? 0) + n
+  return Object.entries(totals)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, n]) => `${count(n)} ${FAILURE_REASONS[k] ?? k}`)
+    .join(', ')
+}
+
+export function BottleneckInsight({ b, failures = 0 }: { b: Bottleneck; failures?: number }) {
+  if (!isOverloaded(b, failures)) {
     return (
       <p className="insight">
         Nothing is overloaded. The little waiting there is happens mostly at <strong>{b.stage}</strong> (
@@ -193,7 +218,16 @@ function graphSections(results: SimResults[]): [string | null, Row[]][] {
   const graphs = results.map((r) => r.config as GraphConfig)
   const flowNames = [...new Set(results.flatMap((r) => r.flows.map((f) => f.name)))]
   const nodeNames = [...new Set(results.flatMap((r) => r.stages.map((s) => s.name)))]
-  const hasTimeouts = graphs.some((g) => Object.values(g.flows).some((f) => walkCalls(f.request).some((c) => c.timeout != null)))
+  const anyFailed = results.some((r) => failedCount(r) > 0)
+  const hasTimeouts = anyFailed || graphs.some((g) => Object.values(g.flows).some((f) => walkCalls(f.request).some((c) => c.timeout != null)))
+  // Rows for features nobody uses would be columns of zeros: leave them out.
+  const used = (get: (r: SimResults) => number) => results.some((r) => {
+    try {
+      return get(r) > 0
+    } catch {
+      return false
+    }
+  })
   const fl = (name: string, get: (f: SimResults['flows'][number]) => string) => (r: SimResults) => {
     const f = r.flows.find((x) => x.name === name)
     return f ? get(f) : MISSING
@@ -219,6 +253,17 @@ function graphSections(results: SimResults[]): [string | null, Row[]][] {
       )
       const rows: Row[] = [['Requests', fl(name, (f) => count(f.generated))]]
       if (hasTimeouts) rows.push(['Failed', fl(name, (f) => count(f.failed))])
+      for (const [reason, label] of Object.entries(FAILURE_REASONS)) {
+        if (used((r) => r.flows.find((f) => f.name === name)?.failures[reason] ?? 0)) {
+          rows.push([`…${label}`, fl(name, (f) => count(f.failures[reason] ?? 0))])
+        }
+      }
+      if (used((r) => r.flows.find((f) => f.name === name)?.retried ?? 0)) {
+        rows.push(['Retried by client', fl(name, (f) => count(f.retried))])
+      }
+      if (used((r) => r.flows.find((f) => f.name === name)?.dead_lettered ?? 0)) {
+        rows.push(['Dead-lettered', fl(name, (f) => count(f.dead_lettered))])
+      }
       rows.push(
         ['Avg response', fl(name, (f) => seconds(f.avg_response_latency))],
         ['P95 response', fl(name, (f) => seconds(f.p95_response_latency))],
@@ -245,6 +290,18 @@ function graphSections(results: SimResults[]): [string | null, Row[]][] {
         ['Peak queue', nd(name, (s) => count(s.max_queue_depth))],
       )
       if (hasTimeouts) rows.push(['Wasted calls', nd(name, (s) => count(s.wasted))])
+      const extra: [string, (s: SimResults['stages'][number]) => number][] = [
+        ['Retries received', (s) => s.retries],
+        ['Rejected (queue full)', (s) => s.rejected],
+        ['Errors', (s) => s.errors],
+        ['Circuit open', (s) => s.short_circuited],
+      ]
+      for (const [label, get] of extra) {
+        if (used((r) => {
+          const s = r.stages.find((x) => x.name === name)
+          return s ? get(s) : 0
+        })) rows.push([label, nd(name, (s) => count(get(s)))])
+      }
       return [`Node: ${name}`, rows]
     }),
   ]

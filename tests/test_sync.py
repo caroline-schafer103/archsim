@@ -90,5 +90,5 @@ def test_cli_explains_the_bottleneck(capsys):
     out = capsys.readouterr().out
     assert "Bottleneck (v1-no-index): db" in out
     assert "waiting on catalog" in out and "catalog spends" in out
-    assert "requests timed out" in out
+    assert "requests failed (35%: 17160 timeout)" in out
     assert "api -> catalog -> db" in out

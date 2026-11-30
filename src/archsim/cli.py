@@ -17,6 +17,7 @@ Any run: --chart chart.png, --json results.json
 
 import argparse
 import json
+from collections import Counter
 import random
 import sys
 from collections.abc import Callable
@@ -54,10 +55,37 @@ GRAPH_SYSTEM_ROWS: list[Row] = [
 ]
 
 
-def _flow_rows(name: str, show_completion: bool, show_failed: bool) -> list[Row]:
+FAILURE_REASONS = ["timeout", "rejected", "error", "circuit_open"]
+
+
+def _nonzero(rows: list[Row], results: list[SimResults]) -> list[Row]:
+    """Only the rows where some configuration has a value: no columns of zeros for unused features."""
+
+    def present(get: Callable[[SimResults], object], r: SimResults) -> bool:
+        try:
+            return bool(get(r))
+        except KeyError:
+            return False
+
+    return [(label, get) for label, get in rows if any(present(get, r) for r in results)]
+
+
+def _flow_rows(name: str, results: list[SimResults], show_completion: bool, show_failed: bool) -> list[Row]:
     rows: list[Row] = [("  Requests", lambda r: r.flow(name).generated)]
     if show_failed:
-        rows.append(("  Failed (timeout)", lambda r: r.flow(name).failed))
+        rows.append(("  Failed", lambda r: r.flow(name).failed))
+        rows += _nonzero(
+            [(f"    {reason.replace('_', ' ')}", lambda r, k=reason: r.flow(name).failures.get(k, 0))
+             for reason in FAILURE_REASONS],
+            results,
+        )
+    rows += _nonzero(
+        [
+            ("  Retried by client", lambda r: r.flow(name).retried),
+            ("  Dead-lettered", lambda r: r.flow(name).dead_lettered),
+        ],
+        results,
+    )
     rows += [
         ("  Avg response (s)", lambda r: r.flow(name).avg_response_latency),
         ("  P95 response (s)", lambda r: r.flow(name).p95_response_latency),
@@ -72,7 +100,9 @@ def _flow_rows(name: str, show_completion: bool, show_failed: bool) -> list[Row]
     return rows
 
 
-def _stage_rows(name: str, show_waiting: bool = False, show_wasted: bool = False) -> list[Row]:
+def _stage_rows(
+    name: str, show_waiting: bool = False, show_wasted: bool = False, results: list[SimResults] | None = None
+) -> list[Row]:
     rows: list[Row] = [
         ("  Workers", lambda r: r.stage(name).workers),
         ("  Capacity (/s)", lambda r: r.stage(name).capacity),
@@ -85,6 +115,16 @@ def _stage_rows(name: str, show_waiting: bool = False, show_wasted: bool = False
         rows.append(("    waiting on calls", lambda r: r.stage(name).waiting_utilization))
     if show_wasted:
         rows.append(("  Wasted calls", lambda r: r.stage(name).wasted))
+    if results is not None:
+        rows += _nonzero(
+            [
+                ("  Retries received", lambda r: r.stage(name).retries),
+                ("  Rejected (queue full)", lambda r: r.stage(name).rejected),
+                ("  Errors", lambda r: r.stage(name).errors),
+                ("  Circuit open", lambda r: r.stage(name).short_circuited),
+            ],
+            results,
+        )
     return rows
 
 
@@ -132,14 +172,16 @@ def _sections(results: list[SimResults]) -> list[tuple[str | None, list[Row]]]:
         sections = [(None, list(GRAPH_SYSTEM_ROWS))]
         if has_spikes:
             sections[0][1].append(("Spike recovery (s)", lambda r: r.spike_recovery))
-        has_timeouts = any(f.has_timeouts for g in graphs for f in g.flows.values())
+        any_failed = any(f.failed for r in results for f in r.flows)
+        has_timeouts = any(f.has_timeouts for g in graphs for f in g.flows.values()) or any_failed
         for name in _ordered_union([[f.name for f in r.flows] for r in results]):
             flows = [g.flows[name] for g in graphs if name in g.flows]
             has_async = any(g.has_async(g.flows[name]) for g in graphs if name in g.flows)
-            sections.append((f"[flow {name}]", _flow_rows(name, has_async, any(f.has_timeouts for f in flows))))
+            show_failed = any(f.has_timeouts for f in flows) or any_failed
+            sections.append((f"[flow {name}]", _flow_rows(name, results, has_async, show_failed)))
         for name in node_names:
             waits = any(s.name == name and s.waiting_on for r in results for s in r.stages)
-            sections.append((f"[node {name}]", _stage_rows(name, waits, has_timeouts)))
+            sections.append((f"[node {name}]", _stage_rows(name, waits, has_timeouts, results)))
     if len(node_names) > 1:
         sections.append((None, [("Bottleneck", lambda r: r.bottleneck.stage if r.bottleneck else "none")]))
     return sections
@@ -170,13 +212,17 @@ def print_table(results: list[SimResults]) -> None:
 def print_notes(results: list[SimResults]) -> None:
     for r in results:
         b = r.bottleneck
-        if len(r.stages) > 1 and b:
-            print(f"\n{bottleneck_sentence(r.config.name, b)}")
         failed = sum(f.failed for f in r.flows)
+        if len(r.stages) > 1 and b:
+            print(f"\n{bottleneck_sentence(r.config.name, b, failures=failed > 0)}")
         if failed:
+            reasons = Counter()
+            for f in r.flows:
+                reasons.update(f.failures)
+            why = ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in reasons.most_common())
             print(
-                f"\nWarning ({r.config.name}): {failed} of {r.generated} requests timed out "
-                f"({failed / r.generated:.0%}). Latency figures cover successful requests only."
+                f"\nWarning ({r.config.name}): {failed} of {r.generated} requests failed "
+                f"({failed / r.generated:.0%}: {why}). Latency figures cover successful requests only."
             )
         unfinished = r.generated - r.completed - failed
         if r.generated and unfinished / r.generated > UNFINISHED_WARNING_THRESHOLD:
@@ -192,8 +238,9 @@ def print_notes(results: list[SimResults]) -> None:
 OVERLOADED = 0.7
 
 
-def bottleneck_sentence(name: str, b: Bottleneck) -> str:
-    if not b.chain and b.utilization < OVERLOADED:
+def bottleneck_sentence(name: str, b: Bottleneck, failures: bool = False) -> str:
+    # Failures mean something was overloaded at some point, even if it's calm on average.
+    if not b.chain and b.utilization < OVERLOADED and not failures:
         return (
             f"Bottleneck ({name}): nothing is overloaded. The little waiting there is happens mostly at "
             f"{b.stage} ({b.wait_share:.0%} of it), which is {b.utilization:.0%} busy."

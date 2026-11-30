@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { count, percent, rate, seconds } from '../format'
-import { isOverloaded, type CallSpec, type GraphConfig, type SimResults, type StageResults } from '../types'
+import { clock, count, percent, rate, seconds } from '../format'
+
+import { failedCount, isOverloaded, type CallSpec, type GraphConfig, type SimResults, type StageResults } from '../types'
 
 interface Props {
   config: GraphConfig
@@ -16,10 +17,12 @@ interface Edge {
 }
 
 const NODE_W = 172
-const NODE_H = 150
+const NODE_BASE_H = 132 // name, meta, busy meter, peak queue
+const LINE_H = 19 // each extra line: an outage, a wrapped cache label, a problem count
 const FLOW_W = 128
 const FLOW_H = 70
-const COL_GAP = 58
+const MIN_COL_GAP = 58
+const LABEL_CHAR_W = 6.2 // roughly, at the edge label's 11px
 const ROW_GAP = 16
 
 /**
@@ -31,8 +34,19 @@ const ROW_GAP = 16
 export function GraphDiagram({ config, result }: Props) {
   const edges = collectEdges(config)
   const columns = layout(config, edges)
+  // Cards share one height, tall enough for the busiest card; gaps fit the longest arrow label.
+  const extraLines = Math.max(
+    1,
+    ...Object.entries(config.nodes).map(([name, n]) => {
+      const stats = result?.stages.find((s) => s.name === name)
+      return n.outages.length + (n.type === 'cache' ? 1 : 0) + (stats ? Math.min(2, problems(stats).length) : 0)
+    }),
+  )
+  const NODE_H = NODE_BASE_H + LINE_H * extraLines
+  const longestLabel = Math.max(0, ...edges.map((e) => e.labels.join(' · ').length))
+  const COL_GAP = Math.max(MIN_COL_GAP, Math.ceil(longestLabel * LABEL_CHAR_W) + 24)
   const found = result?.bottleneck ?? null
-  const b = found && isOverloaded(found) ? found : null // a calm system has no bottleneck badge
+  const b = found && isOverloaded(found, result ? failedCount(result) : 0) ? found : null // a calm system has no badge
   const blamed = new Set((b?.chain ?? []).map((s) => `${s.node}>${s.waits_on}`))
   const pilesUpAt = b?.chain[0]?.node
 
@@ -103,7 +117,12 @@ export function GraphDiagram({ config, result }: Props) {
                   <path d={d} className={`edge ${e.kind}${hot ? ' blame' : ''}`} markerEnd={`url(#arrow-${hot ? 'blame' : 'plain'})`} />
                   {label && (
                     // Near the arrowhead, so labels on edges into one node don't collide at the midpoint.
-                    <text x={backwards ? (x1 + x2) / 2 : x2 - 10} y={backwards ? Math.min(y1, y2) - 70 : y2 - 7} className="edge-label" textAnchor="end">
+                    <text
+                      x={(x1 + x2) / 2}
+                      y={backwards ? Math.min(y1, y2) - 70 : (y1 + y2) / 2 - 7}
+                      className="edge-label"
+                      textAnchor="middle"
+                    >
                       {label}
                     </text>
                   )}
@@ -159,6 +178,12 @@ export function GraphDiagram({ config, result }: Props) {
                   {node.type === 'topic' && <span className="node-type">topic · </span>}
                   {node.workers} workers × {seconds(node.service_time)}
                 </div>
+                {node.outages.map((o, i) => (
+                  <div className="node-outage" key={i}>
+                    {o.workers ? 'Outage' : 'Down'} {clock(o.start)}–{clock(o.start + o.duration)}
+                    {o.workers ? `: ${o.workers} up` : ''}
+                  </div>
+                ))}
                 {stats ? <NodeStats stats={stats} /> : <div className="node-meta">run to see results</div>}
               </div>
             )
@@ -212,12 +237,14 @@ function NodeStats({ stats }: { stats: StageResults }) {
         <span>Peak queue</span>
         <strong>{count(stats.max_queue_depth)}</strong>
       </div>
-      {stats.wasted > 0 && (
-        <div className="stat-line bad">
-          <span>Wasted calls</span>
-          <strong>{count(stats.wasted)}</strong>
-        </div>
-      )}
+      {problems(stats)
+        .slice(0, 2) // the card has room for two; the table below has them all
+        .map(([label, n]) => (
+          <div className="stat-line bad" key={label}>
+            <span>{label}</span>
+            <strong>{count(n)}</strong>
+          </div>
+        ))}
     </div>
   )
 }
@@ -227,6 +254,18 @@ function NodeStats({ stats }: { stats: StageResults }) {
  * topic subscribers. Calls between the same two nodes share one arrow, labelled
  * with how many calls each request makes there and how often they happen.
  */
+/** Signs of trouble at a node, most telling first. */
+function problems(s: StageResults): [string, number][] {
+  const all: [string, number][] = [
+    ['Wasted calls', s.wasted],
+    ['Rejected', s.rejected],
+    ['Circuit open', s.short_circuited],
+    ['Retries in', s.retries],
+    ['Errors', s.errors],
+  ]
+  return all.filter(([, n]) => n > 0)
+}
+
 function collectEdges(config: GraphConfig): Edge[] {
   const edges = new Map<string, Edge & { count: number; probabilities: Set<string> }>()
   const add = (from: string, to: string, kind: EdgeKind, call: { repeat?: number; probability?: number }, extra?: string) => {
@@ -258,6 +297,8 @@ function collectEdges(config: GraphConfig): Edge[] {
     expandNode(call.node)
     for (const c of call.calls) {
       add(call.node, c.node, 'sync', c, call.parallel ? 'parallel' : undefined)
+      if (c.retries) add(call.node, c.node, 'sync', { repeat: 0 }, `retry ×${c.retries}`)
+      if (c.circuit_breaker) add(call.node, c.node, 'sync', { repeat: 0 }, 'breaker')
       walk(c)
     }
     for (const c of call.then) {
@@ -266,13 +307,14 @@ function collectEdges(config: GraphConfig): Edge[] {
     }
   }
   for (const [name, flow] of Object.entries(config.flows)) {
-    add(`flow:${name}`, flow.request.node, 'sync', flow.request)
+    add(`flow:${name}`, flow.request.node, 'sync', flow.request, flow.request.retries ? `retry ×${flow.request.retries}` : undefined)
     walk(flow.request)
   }
   return [...edges.values()].map(({ count, probabilities, ...e }) => ({
     ...e,
     labels: [
       ...(count > 1 && !e.from.startsWith('flow:') ? [`×${count}`] : []),
+      // (retry and breaker labels were added with a count of 0, so they don't change ×N)
       ...[...probabilities].map((p) => (e.labels.includes('on a miss') ? `${p} miss` : `${p} of the time`)),
       ...e.labels.filter((l) => !(l === 'on a miss' && probabilities.size)),
     ],

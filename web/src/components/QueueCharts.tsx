@@ -10,7 +10,7 @@ import {
   type TooltipProps,
 } from 'recharts'
 import { clock, seconds } from '../format'
-import { durationOf, spikesOf, type SimResults } from '../types'
+import { durationOf, isGraph, spikesOf, type Outage, type SimResults } from '../types'
 
 export const SERIES = Array.from({ length: 8 }, (_, i) => `var(--series-${i + 1})`)
 
@@ -65,6 +65,17 @@ export function QueueCharts({ results }: Props) {
               <ResponsiveContainer width="100%" height={180}>
                 <LineChart data={rows} syncId="queues" margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
                   <CartesianGrid vertical={false} stroke="var(--grid)" />
+                  {outagesOf(results, name).map((o, i) => (
+                    <ReferenceArea
+                      key={`outage-${i}`}
+                      x1={o.start}
+                      x2={Math.min(duration, o.start + o.duration)}
+                      fill="var(--outage)"
+                      fillOpacity={1}
+                      ifOverflow="hidden"
+                      label={{ value: o.workers ? `outage: ${o.workers} workers` : 'outage', position: 'insideTop', fill: 'var(--status-critical)', fontSize: 11 }}
+                    />
+                  ))}
                   {spikes.map(({ spike: s, label }, i) => (
                     <ReferenceArea
                       key={i}
@@ -125,6 +136,14 @@ export function QueueCharts({ results }: Props) {
       </p>
     </div>
   )
+}
+
+/** A node's outages, from the first run that has that node. */
+function outagesOf(results: SimResults[], node: string): Outage[] {
+  for (const r of results) {
+    if (isGraph(r.config) && r.config.nodes[node]) return r.config.nodes[node].outages ?? []
+  }
+  return []
 }
 
 function isGraphRun(results: SimResults[]): boolean {
