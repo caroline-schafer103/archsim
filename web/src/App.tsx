@@ -6,7 +6,7 @@ import { Inspector } from './components/Inspector'
 import { PipelineDiagram } from './components/PipelineDiagram'
 import { QueueCharts, SERIES } from './components/QueueCharts'
 import { ResultsTable, Summary } from './components/Results'
-import { YamlEditor, type SidebarTab, type SourceVersion } from './components/YamlEditor'
+import { VersionBar, YamlPanel, type SourceVersion } from './components/YamlEditor'
 import { editDesign, parseDesign } from './design/doc'
 import { isGraph, type Example, type SimConfig, type SimResults } from './types'
 
@@ -20,12 +20,12 @@ duration: 120           # seconds to simulate
 seed: 1
 
 nodes:
-  api: {workers: 20, service_time: 0.01}
-  db:  {workers: 10, service_time: 0.02}
+  api: {workers: 100, service_time: 0.005}   # a fleet of servers, simple work
+  db:  {workers: 25, service_time: 0.02}     # a typical connection pool, a query each
 
 flows:
   requests:
-    rate: 50            # per second
+    rate: 100           # per second
     request:
       node: api
       calls:
@@ -81,7 +81,10 @@ export default function App() {
   const [error, setError] = useState<string | null>(null)
   const [stale, setStale] = useState(false)
   const [selection, setSelection] = useState<Selection>(null)
-  const [sidebarTab, setSidebarTab] = useState<SidebarTab>('edit')
+  const [showFile, setShowFile] = useState(false) // the YAML instead of the editor
+  // Beginners see servers, databases, caches and traffic; advanced shows topics, async calls and failures.
+  const [advanced, setAdvanced] = useState(() => localStorage.getItem('archsim:advanced') === '1')
+  useEffect(() => localStorage.setItem('archsim:advanced', advanced ? '1' : '0'), [advanced])
   const requestId = useRef(0)
 
   const run = useCallback(async (input: SimConfig | SourceVersion[], cmp: Compare) => {
@@ -253,6 +256,16 @@ export default function App() {
               ))}
             </select>
           </label>
+          {sources && (
+            <VersionBar
+              versions={sources}
+              active={activeVersion}
+              labels={sources.map((v, i) => results?.[i]?.config.name ?? v.id)}
+              onSelect={showVersion}
+              onAdd={addVersion}
+              onRemove={removeVersion}
+            />
+          )}
           <button
             className={`primary${stale ? ' attention' : ''}`}
             disabled={!canRun || running}
@@ -267,26 +280,44 @@ export default function App() {
       <div className={`layout${graphMode ? ' wide-sidebar' : ''}`}>
         <aside className="sidebar">
           {config && <Editor config={config} onChange={updateConfig} compare={compare} onCompareChange={updateCompare} />}
-          {sources && (
-            <YamlEditor
-              versions={sources}
-              active={activeVersion}
-              onSelect={showVersion}
-              onChange={updateSource}
-              onAdd={addVersion}
-              onRemove={removeVersion}
-              tab={sidebarTab}
-              onTabChange={setSidebarTab}
-              modified={modified}
-              onReset={resetDesign}
-              inspector={
-                parsed?.config ? (
-                  <Inspector config={parsed.config} selection={selection} onSelect={setSelection} onEdit={onEdit} />
+          {sources && showFile && (
+            <YamlPanel version={sources[activeVersion]} onChange={(text) => updateSource(activeVersion, text)} onBack={() => setShowFile(false)} />
+          )}
+          {sources && !showFile && (
+            <>
+              <section className="inspector-section">
+                {parsed?.config ? (
+                  <Inspector advanced={advanced} config={parsed.config} selection={selection} onSelect={setSelection} onEdit={onEdit} />
                 ) : (
-                  <p className="hint">The YAML has a problem; fix it in the YAML tab to edit here again.</p>
-                )
-              }
-            />
+                  <p className="hint">
+                    The file has a problem.{' '}
+                    <button className="link" onClick={() => setShowFile(true)}>
+                      Fix it in the file view
+                    </button>
+                  </p>
+                )}
+              </section>
+              <div className="sidebar-footer">
+                <label>
+                  <input type="checkbox" checked={advanced} onChange={(e) => setAdvanced(e.target.checked)} /> Show advanced options
+                </label>
+                <span className="hint">Topics, hand-offs that don't wait, retries, outages, and other failures.</span>
+                <div>
+                  <button className="link" onClick={() => setShowFile(true)}>
+                    View as a file (YAML)
+                  </button>
+                  {modified && (
+                    <>
+                      {' · '}
+                      <button className="link" onClick={resetDesign}>
+                        Reset to the original
+                      </button>
+                    </>
+                  )}
+                </div>
+                <span className="hint">Your changes are saved in this browser.</span>
+              </div>
+            </>
           )}
         </aside>
 
@@ -311,7 +342,7 @@ export default function App() {
             <section className={`panel${(stale || running) && !graphMode ? ' dimmed' : ''}`}>
               <div className="panel-head">
                 <h2>Architecture{graphMode && sources && sources.length > 1 ? `: ${sources[activeVersion]?.id}` : ''}</h2>
-                {results && results.length > 1 && (
+                {results && results.length > 1 && !graphMode && (
                   <div className="run-picker" role="tablist" aria-label="Show run">
                     {results.map((r, k) => (
                       <button
@@ -331,12 +362,13 @@ export default function App() {
               {graphMode ? (
                 parsed?.config ? (
                   <Canvas
+                    advanced={advanced}
                     config={parsed.config}
                     result={stale ? null : (results?.[activeVersion] ?? null)}
                     selection={selection}
                     onSelect={(s) => {
                       setSelection(s)
-                      if (s) setSidebarTab('edit')
+                      if (s) setShowFile(false)
                     }}
                     onEdit={onEdit}
                   />
@@ -345,7 +377,10 @@ export default function App() {
                     <span className="badge critical">
                       <span aria-hidden>✕</span> YAML
                     </span>{' '}
-                    {parsed?.error} Fix it in the YAML tab.
+                    {parsed?.error}{' '}
+                    <button className="link" onClick={() => setShowFile(true)}>
+                      Fix it in the file view
+                    </button>
                   </div>
                 )
               ) : (
@@ -365,16 +400,28 @@ export default function App() {
             </section>
           )}
 
-          {results && (
+          {results && graphMode && (
+            <details className={`panel results-details${stale || running ? ' dimmed' : ''}`}>
+              <summary>
+                Details: {results.length > 1 ? 'every version side by side, ' : ''}queues over time, and every number
+              </summary>
+              <h2>{results.length > 1 ? 'Comparison' : 'All metrics'}</h2>
+              <ResultsTable results={results} />
+              <h2>Requests waiting at each component</h2>
+              <QueueCharts results={results} />
+            </details>
+          )}
+
+          {results && !graphMode && (
             <section className={`panel${stale || running ? ' dimmed' : ''}`}>
               <div className="panel-head">
-                <h2>Queue depth by {graphMode ? 'node' : 'stage'}</h2>
+                <h2>Queue depth by stage</h2>
               </div>
               <QueueCharts results={results} />
             </section>
           )}
 
-          {results && (
+          {results && !graphMode && (
             <section className={`panel${stale || running ? ' dimmed' : ''}`}>
               <div className="panel-head">
                 <h2>{results.length > 1 ? 'Comparison' : 'All metrics'}</h2>

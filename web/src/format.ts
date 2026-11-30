@@ -15,7 +15,7 @@ export function percent(value: number): string {
 }
 
 export function rate(value: number): string {
-  return `${value < 10 ? value.toFixed(2).replace(/\.?0+$/, '') : Math.round(value)}/s`
+  return `${value < 10 ? value.toFixed(2).replace(/\.?0+$/, '') : Math.round(value).toLocaleString('en-US')}/s`
 }
 
 export function count(value: number): string {

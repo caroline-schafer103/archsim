@@ -361,10 +361,14 @@ class GraphConfig(_Strict):
         return self
 
     def expected_calls(self) -> float:
+        """Roughly how many node visits a run makes: the base rate, plus the extra during each spike."""
         total = 0.0
         for f in self.flows.values():
-            peak = max([s.multiplier for s in f.spikes], default=1)
-            total += f.rate * self.duration * max(peak, 1) * self.calls_per_request(f)
+            requests = f.rate * self.duration
+            for s in f.spikes:
+                overlap = max(0.0, min(s.end, self.duration) - s.start)
+                requests += f.rate * (s.multiplier - 1) * overlap
+            total += requests * self.calls_per_request(f)
         return total
 
     def node(self, name: str) -> Node:

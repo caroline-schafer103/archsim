@@ -32,7 +32,8 @@ export function collectEdges(config: GraphConfig): GraphEdge[] {
   ) => {
     const id = `${from}>${to}>${kind}`
     const e = edges.get(id) ?? { id, from, to, kind, labels: [], paths: [], derived: null, count: 0, probabilities: new Set<string>() }
-    e.count += call.repeat ?? 1
+    // ×N means "N calls per request" at one place, not calls from different traffic added up.
+    e.count = Math.max(e.count, call.repeat ?? 1)
     if ((call.probability ?? 1) < 1) e.probabilities.add(percent(call.probability!))
     if (opts.extra && !e.labels.includes(opts.extra)) e.labels.push(opts.extra)
     if (opts.path) e.paths.push(opts.path)

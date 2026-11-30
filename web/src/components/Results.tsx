@@ -9,6 +9,7 @@ import {
   type GraphConfig,
   type SimResults,
 } from '../types'
+import { estimateLoad } from '../design/load'
 import { SERIES } from './QueueCharts'
 
 /** Headline numbers for one run, plus a plain-English read of the bottleneck. */
@@ -58,63 +59,64 @@ function GraphSummary({ result }: { result: SimResults }) {
   const failed = failedCount(result)
   const reasons = failureReasons(result)
   const slowest = [...result.flows].sort((a, b) => b.p95_response_latency - a.p95_response_latency)[0]
-  const recovery = result.spike_recovery
-  const worstRecovery = recovery.length ? (recovery.includes(null) ? null : Math.max(...(recovery as number[]))) : undefined
-  const b = result.bottleneck
+  const found = result.bottleneck
+  const b = found && isOverloaded(found, failed) ? found : null
+  const load = b && isGraph(result.config) ? estimateLoad(result.config)[b.stage] : null
+  const spiky = load ? load.peakRate > load.rate * 1.001 : false
+
+  // One plain sentence first: did it work, and if not, why.
+  const tone = failed ? 'bad' : b ? 'warn' : 'good'
+  const headline = failed
+    ? `${percent(failed / result.generated)} of requests failed.`
+    : b
+      ? `Every request succeeded, but ${b.stage} is close to its limit.`
+      : 'Healthy: every request succeeded, and nothing is overloaded.'
 
   return (
     <div className="summary">
-      <div className="tiles">
-        {slowest && (
-          <Tile
-            label="Slowest flow, P95"
-            value={seconds(slowest.p95_response_latency)}
-            hint={`${slowest.name}, until it responds`}
-          />
+      <div className={`verdict ${tone}`}>
+        <div className="verdict-head">
+          <span aria-hidden>{tone === 'good' ? '✓' : tone === 'warn' ? '!' : '✕'}</span> {headline}
+        </div>
+        {b && (
+          <div className="verdict-cause">
+            <strong>Cause: {b.stage}</strong> can't keep up
+            {load && isFinite(load.capacity) && (
+              <>
+                {' '}
+                (it gets {rate(spiky ? load.peakRate : load.rate)}
+                {spiky ? ' during the spike' : ''} but can only do about {rate(load.capacity)})
+              </>
+            )}
+            .
+            {b.chain.length > 0 && (
+              <>
+                {' '}
+                Requests pile up at <strong>{b.chain[0].node}</strong>, because it waits for{' '}
+                {b.chain.map((s) => s.waits_on).join(', which waits for ')}.
+              </>
+            )}
+          </div>
         )}
-        <Tile
-          label="Failed requests"
-          value={failed ? percent(failed / result.generated) : '0'}
-          hint={failed ? `${count(failed)} of ${count(result.generated)}: ${reasons}` : 'nothing failed'}
-        />
-        {worstRecovery !== undefined && (
-          <Tile
-            label="Spike recovery"
-            value={seconds(worstRecovery)}
-            hint={worstRecovery === null ? 'still backed up at the end' : 'until queues are back to normal'}
-          />
+        {failed > 0 && (
+          <div className="verdict-detail">
+            {count(failed)} of {count(result.generated)}: {reasons}.
+            {result.stages.some((s) => s.wasted) && ' Components kept working on requests whose users had already given up.'}
+          </div>
         )}
-        <Tile
-          label="Bottleneck"
-          value={b && isOverloaded(b, failed) ? b.stage : 'None'}
-          hint={
-            !b
-              ? 'nothing had to wait'
-              : !isOverloaded(b, failed)
-                ? `nothing overloaded; ${b.stage} is ${percent(b.utilization)} busy`
-                : b.chain.length
-                  ? `work piles up at ${b.chain[0].node}`
-                  : `${percent(b.wait_share)} of all waiting`
-          }
-        />
       </div>
 
-      {b && <BottleneckInsight b={b} failures={failed} />}
-      {failed > 0 && (
-        <p className="warning">
-          <span className="badge warning">
-            <span aria-hidden>!</span> Failures
-          </span>{' '}
-          {count(failed)} of {count(result.generated)} requests failed ({reasons}). Latency figures cover successful
-          requests only.
-          {result.stages.some((s) => s.wasted) && (
-            <>
-              {' '}
-              Nodes kept working on requests whose callers had given up: see <em>wasted calls</em>.
-            </>
-          )}
-        </p>
-      )}
+      <div className="tiles">
+        {slowest && (
+          <Tile label="Slowest traffic, P95" value={seconds(slowest.p95_response_latency)} hint={`${slowest.name}: 95% answered within this`} />
+        )}
+        <Tile label="Failed" value={failed ? percent(failed / result.generated) : '0'} hint={failed ? `${count(failed)} of ${count(result.generated)}` : 'nothing failed'} />
+        <Tile
+          label="Bottleneck"
+          value={b ? b.stage : 'None'}
+          hint={b ? `${percent(b.utilization)} busy on average` : found ? `busiest: ${found.stage}, ${percent(found.utilization)}` : 'nothing had to wait'}
+        />
+      </div>
     </div>
   )
 }
@@ -275,7 +277,7 @@ function graphSections(results: SimResults[]): [string | null, Row[]][] {
           ['P95 completion', fl(name, (f) => seconds(f.p95_completion_latency))],
         )
       }
-      return [`Flow: ${name}`, rows]
+      return [`Traffic: ${name}`, rows]
     }),
     ...nodeNames.map((name): [string, Row[]] => {
       const waits = results.some((r) => r.stages.some((s) => s.name === name && s.waiting_utilization > 0))
@@ -284,7 +286,7 @@ function graphSections(results: SimResults[]): [string | null, Row[]][] {
         ['Capacity', nd(name, (s) => rate(s.capacity))],
         ['Busy', nd(name, (s) => percent(s.utilization))],
       ]
-      if (waits) rows.push(['…waiting on calls', nd(name, (s) => percent(s.waiting_utilization))])
+      if (waits) rows.push(['…waiting for others', nd(name, (s) => percent(s.waiting_utilization))])
       rows.push(
         ['Avg wait', nd(name, (s) => seconds(s.avg_wait_time))],
         ['Peak queue', nd(name, (s) => count(s.max_queue_depth))],
@@ -302,7 +304,7 @@ function graphSections(results: SimResults[]): [string | null, Row[]][] {
           return s ? get(s) : 0
         })) rows.push([label, nd(name, (s) => count(get(s)))])
       }
-      return [`Node: ${name}`, rows]
+      return [name, rows]
     }),
   ]
 }

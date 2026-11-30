@@ -13,37 +13,78 @@ import {
   type Path,
 } from '../design/doc'
 import { collectEdges, defaultBacking } from '../design/graph'
+import { estimateLoad } from '../design/load'
+import { AT_ONCE, GIVE_UP, HIT_RATIO, SPIKE, TAKES, TRAFFIC, type Preset } from '../design/presets'
+import { percent, rate, seconds } from '../format'
 import type { CallSpec, GraphConfig } from '../types'
 import type { Edit, Selection } from './Canvas'
 
 interface Props {
+  advanced: boolean
   config: GraphConfig
   selection: Selection
   onSelect: (s: Selection) => void
   onEdit: (edit: Edit) => void
 }
 
-/** Edit whatever is selected on the canvas. Every change is written to the YAML. */
-export function Inspector({ config, selection, onSelect, onEdit }: Props) {
+/** Edit whatever is selected on the canvas; with nothing selected, an overview of the design. */
+export function Inspector({ advanced, config, selection, onSelect, onEdit }: Props) {
+  const item = { config, onSelect, onEdit, advanced }
   if (selection?.kind === 'node' && config.nodes[selection.name]) {
-    return <NodeInspector key={selection.name} name={selection.name} config={config} onSelect={onSelect} onEdit={onEdit} />
+    return <NodeInspector key={selection.name} name={selection.name} {...item} />
   }
   if (selection?.kind === 'flow' && config.flows[selection.name]) {
-    return <FlowInspector key={selection.name} name={selection.name} config={config} onSelect={onSelect} onEdit={onEdit} />
+    return <FlowInspector key={selection.name} name={selection.name} {...item} />
   }
   if (selection?.kind === 'edge') {
     const edge = collectEdges(config).find((e) => e.id === selection.id)
     if (edge) return <EdgeInspector key={edge.id} edgeId={edge.id} config={config} onSelect={onSelect} onEdit={onEdit} />
   }
+  return <Overview config={config} onSelect={onSelect} />
+}
+
+/** What's in the design, at a glance. Click anything to edit it. */
+function Overview({ config, onSelect }: { config: GraphConfig; onSelect: (s: Selection) => void }) {
+  const loads = estimateLoad(config)
   return (
-    <div className="inspector empty">
-      <h3>Edit the design</h3>
+    <div className="inspector">
+      <div className="overview-group">
+        <h3>Traffic</h3>
+        {Object.entries(config.flows).map(([name, f]) => (
+          <button key={name} className="overview-row" onClick={() => onSelect({ kind: 'flow', name })}>
+            <span className="overview-name">{name}</span>
+            <span className="overview-detail">
+              {rate(f.rate)}
+              {f.spikes.length > 0 && `, spikes to ${rate(f.rate * Math.max(...f.spikes.map((s) => s.multiplier)))}`}
+            </span>
+          </button>
+        ))}
+      </div>
+      <div className="overview-group">
+        <h3>Components</h3>
+        {Object.entries(config.nodes).map(([name, n]) => {
+          const load = loads[name]
+          return (
+            <button key={name} className="overview-row" onClick={() => onSelect({ kind: 'node', name })}>
+              <span className="overview-name">{name}</span>
+              <span className="overview-detail">
+                {n.type === 'cache' ? 'cache, ' : n.type === 'topic' ? 'topic, ' : ''}
+                {n.workers} at once × {seconds(n.service_time)}
+              </span>
+              {load && (
+                <span className={`overview-load${load.peakBusy > 1 ? ' bad' : ''}`} title="Expected load (at the biggest spike)">
+                  {percent(load.busy)}
+                  {load.peakBusy > load.busy + 0.005 && ` → ${percent(load.peakBusy)}`}
+                </span>
+              )}
+            </button>
+          )
+        })}
+      </div>
       <ul className="hint-list">
-        <li>Click a card or an arrow to change it here.</li>
-        <li>Add services, caches, topics and flows with the buttons above the canvas.</li>
-        <li>Drag from a card's right edge to another card to add a call.</li>
-        <li>Everything you change is written to the YAML tab, and the YAML tab can change everything.</li>
-        <li>Run the simulation to see how it behaves.</li>
+        <li>Click a card, or a line above, to change it.</li>
+        <li>To connect two cards, drag from the dot on one card's right edge to another card.</li>
+        <li>Load over 100% means a component can't keep up. Run the simulation to see what happens.</li>
       </ul>
     </div>
   )
@@ -104,6 +145,65 @@ function PercentField(props: { label: string; value: number | null; onCommit: (v
   )
 }
 
+/**
+ * Pick a named level ("Heavy: 500/s") instead of guessing a number. The number
+ * is always shown, so the names teach the figures; "Custom…" opens a number box.
+ */
+function PresetField(props: {
+  label: string
+  value: number | null
+  presets: Preset[]
+  format: (v: number) => string
+  onCommit: (v: number | null) => void
+  custom: (value: number | null, onCommit: (v: number | null) => void) => React.ReactNode
+  none?: string // e.g. 'Never': choosing it clears the value
+}) {
+  const { label, value, presets, format, onCommit, custom, none } = props
+  const match = value == null ? null : presets.find((p) => Math.abs(p.value - value) < 1e-9)
+  const [customOpen, setCustomOpen] = useState(false)
+  const showCustom = customOpen || (value != null && !match)
+  const selected = showCustom ? 'custom' : value == null ? 'none' : String(match!.value)
+  return (
+    <div className="preset-field">
+      <label className="field">
+        <span>{label}</span>
+        <select
+          value={selected}
+          onChange={(e) => {
+            const v = e.target.value
+            if (v === 'custom') return setCustomOpen(true)
+            setCustomOpen(false)
+            onCommit(v === 'none' ? null : Number(v))
+          }}
+        >
+          {none && <option value="none">{none}</option>}
+          {presets.map((p) => (
+            <option key={p.value} value={String(p.value)}>
+              {p.label}: {format(p.value)}
+            </option>
+          ))}
+          <option value="custom">Custom…</option>
+        </select>
+      </label>
+      {showCustom ? custom(value, onCommit) : match && <span className="preset-example">≈ {match.example}</span>}
+    </div>
+  )
+}
+
+/** A duration edited in milliseconds and stored in seconds. */
+function MsField(props: { label: string; value: number | null; onCommit: (v: number | null) => void; optional?: boolean; placeholder?: string }) {
+  const { value, onCommit, ...rest } = props
+  return (
+    <NumberField
+      {...rest}
+      unit="ms"
+      min={0.001}
+      value={value == null ? null : Math.round(value * 1e6) / 1e3}
+      onCommit={(v) => onCommit(v == null ? null : v / 1000)}
+    />
+  )
+}
+
 function NameField({ value, taken, onCommit }: { value: string; taken: string[]; onCommit: (v: string) => void }) {
   const [text, setText] = useState(value)
   useEffect(() => setText(value), [value])
@@ -158,12 +258,13 @@ function DeleteButton({ label, problem, onDelete }: { label: string; problem: st
 
 interface ItemProps {
   name: string
+  advanced: boolean
   config: GraphConfig
   onSelect: (s: Selection) => void
   onEdit: (edit: Edit) => void
 }
 
-function NodeInspector({ name, config, onSelect, onEdit }: ItemProps) {
+function NodeInspector({ name, advanced, config, onSelect, onEdit }: ItemProps) {
   const node = config.nodes[name]
   const at = (field: string) => ['nodes', name, field]
   const set = (field: string, value: unknown) => onEdit((doc) => setValue(doc, at(field), value))
@@ -174,7 +275,7 @@ function NodeInspector({ name, config, onSelect, onEdit }: ItemProps) {
       for (const f of ['type', 'hit_ratio', 'backing', 'subscribers']) remove(doc, at(f))
       if (type === 'cache') {
         setValue(doc, at('type'), 'cache')
-        setValue(doc, at('hit_ratio'), 0.9)
+        setValue(doc, at('hit_ratio'), 0.8)
         setValue(doc, at('backing'), defaultBacking(config, name) ?? others[0])
       } else if (type === 'topic') {
         setValue(doc, at('type'), 'topic')
@@ -185,7 +286,7 @@ function NodeInspector({ name, config, onSelect, onEdit }: ItemProps) {
   return (
     <div className="inspector">
       <div className="inspector-head">
-        <h3>{node.type === 'service' ? 'Service' : node.type === 'cache' ? 'Cache' : 'Topic'}</h3>
+        <h3>{node.type === 'service' ? 'Component' : node.type === 'cache' ? 'Cache' : 'Topic'}</h3>
       </div>
       <NameField
         value={name}
@@ -195,34 +296,50 @@ function NodeInspector({ name, config, onSelect, onEdit }: ItemProps) {
           onSelect({ kind: 'node', name: to })
         }}
       />
-      <div className="field-grid">
-        <label className="field">
-          <span>Kind</span>
-          <select value={node.type} onChange={(e) => setType(e.target.value)} disabled={!others.length && node.type === 'service'}>
-            <option value="service">Service</option>
-            <option value="cache">Cache</option>
-            <option value="topic">Topic</option>
-          </select>
-        </label>
-        <label className="field">
-          <span>Timing</span>
-          <select value={node.service} onChange={(e) => set('service', e.target.value === 'exponential' ? undefined : 'constant')}>
-            <option value="exponential">Varies</option>
-            <option value="constant">Always the same</option>
-          </select>
-        </label>
-        <NumberField label="Workers" integer min={1} value={node.workers} onCommit={(v) => set('workers', v ?? undefined)} />
-        <NumberField label="Time per call" unit="s" min={0.000001} value={node.service_time} onCommit={(v) => set('service_time', v ?? undefined)} />
-      </div>
+      <PresetField
+        label="Handles at once"
+        value={node.workers}
+        presets={AT_ONCE}
+        format={(v) => `${v} requests`}
+        onCommit={(v) => set('workers', v ?? undefined)}
+        custom={(v, commit) => <NumberField label="Requests at once" integer min={1} value={v} onCommit={commit} />}
+      />
+      <PresetField
+        label="Each request takes"
+        value={node.service_time}
+        presets={TAKES}
+        format={(v) => (v < 1 ? `${Math.round(v * 1000)}ms` : `${v}s`)}
+        onCommit={(v) => set('service_time', v ?? undefined)}
+        custom={(v, commit) => <MsField label="Milliseconds" value={v} onCommit={commit} />}
+      />
       <p className="hint">
-        Workers: requests it handles at once (instances × threads, or a database's connections).
+        So it can do up to <strong>{rate(node.workers / node.service_time)}</strong> on its own. (For a server, "at once" is
+        servers × threads; for a database, its connections.)
       </p>
 
       {node.type === 'cache' && (
-        <div className="field-grid">
-          <PercentField label="Hit ratio" value={node.hit_ratio} onCommit={(v) => set('hit_ratio', v ?? 0)} />
-          <NodeSelect label="On a miss, ask" value={node.backing ?? ''} config={config} exclude={name} onChange={(v) => set('backing', v)} />
-        </div>
+        <>
+          <PresetField
+            label="Has the answer"
+            value={node.hit_ratio}
+            presets={HIT_RATIO}
+            format={percent}
+            onCommit={(v) => set('hit_ratio', v ?? 0)}
+            custom={(v, commit) => <PercentField label="Share of requests" value={v} onCommit={commit} />}
+          />
+          <NodeSelect label="Otherwise asks" value={node.backing ?? ''} config={config} exclude={name} onChange={(v) => set('backing', v)} />
+        </>
+      )}
+
+      {(node.type !== 'topic' || advanced) && others.length > 0 && (
+        <label className="field">
+          <span>Kind</span>
+          <select value={node.type} onChange={(e) => setType(e.target.value)}>
+            <option value="service">Server or database</option>
+            <option value="cache">Cache (answers most requests itself)</option>
+            {advanced && <option value="topic">Topic (passes messages on)</option>}
+          </select>
+        </label>
       )}
 
       {node.type === 'topic' && (
@@ -248,8 +365,16 @@ function NodeInspector({ name, config, onSelect, onEdit }: ItemProps) {
         </div>
       )}
 
+      {advanced && (
       <div className="subsection">
-        <h4>When things go wrong</h4>
+        <h4>Advanced</h4>
+        <label className="field">
+          <span>Timing</span>
+          <select value={node.service} onChange={(e) => set('service', e.target.value === 'exponential' ? undefined : 'constant')}>
+            <option value="exponential">Varies around the average</option>
+            <option value="constant">Always exactly the same</option>
+          </select>
+        </label>
         <div className="field-grid">
           <NumberField
             label="Queue limit"
@@ -277,6 +402,7 @@ function NodeInspector({ name, config, onSelect, onEdit }: ItemProps) {
           + Add outage
         </button>
       </div>
+      )}
 
       <DeleteButton
         label={`Delete ${name}`}
@@ -292,7 +418,7 @@ function NodeInspector({ name, config, onSelect, onEdit }: ItemProps) {
 
 // --- Flows and their call trees ---
 
-function FlowInspector({ name, config, onSelect, onEdit }: ItemProps) {
+function FlowInspector({ name, advanced, config, onSelect, onEdit }: ItemProps) {
   const flow = config.flows[name]
   const root: Path = ['flows', name, 'request']
   const set = (path: Path, value: unknown) => onEdit((doc) => setValue(doc, path, value))
@@ -300,7 +426,7 @@ function FlowInspector({ name, config, onSelect, onEdit }: ItemProps) {
   return (
     <div className="inspector">
       <div className="inspector-head">
-        <h3>Flow</h3>
+        <h3>Traffic</h3>
       </div>
       <NameField
         value={name}
@@ -310,50 +436,72 @@ function FlowInspector({ name, config, onSelect, onEdit }: ItemProps) {
           onSelect({ kind: 'flow', name: to })
         }}
       />
-      <div className="field-grid">
-        <NumberField label="Rate" unit="/s" min={0.000001} value={flow.rate} onCommit={(v) => set(['flows', name, 'rate'], v ?? undefined)} />
-        <label className="field">
-          <span>Arrivals</span>
-          <select value={flow.arrivals} onChange={(e) => set(['flows', name, 'arrivals'], e.target.value === 'poisson' ? undefined : 'constant')}>
-            <option value="poisson">Random</option>
-            <option value="constant">Evenly spaced</option>
-          </select>
-        </label>
-      </div>
+      <PresetField
+        label="How much traffic"
+        value={flow.rate}
+        presets={TRAFFIC}
+        format={(v) => `${rate(v)}`}
+        onCommit={(v) => set(['flows', name, 'rate'], v ?? undefined)}
+        custom={(v, commit) => <NumberField label="Requests per second" min={0.000001} value={v} onCommit={commit} />}
+      />
+      <PresetField
+        label="Users give up after"
+        value={flow.request.timeout}
+        presets={GIVE_UP}
+        none="Never: they wait forever"
+        format={(v) => `${v}s`}
+        onCommit={(v) => set([...root, 'timeout'], v ?? undefined)}
+        custom={(v, commit) => <NumberField label="Seconds" optional min={0.001} placeholder="never" value={v} onCommit={commit} />}
+      />
+      <p className="hint">
+        Goes to: <strong>{pathText(flow.request)}</strong>. To change where it goes, drag between cards on the canvas.
+      </p>
 
       <div className="subsection">
         <h4>Traffic spikes</h4>
         {flow.spikes.map((s, i) => (
-          <div className="row-card spike" key={i}>
-            <NumberField label="Start" unit="s" min={0} value={s.start} onCommit={(v) => set(['flows', name, 'spikes'], flow.spikes.map((x, j) => (j === i ? { ...x, start: v ?? 0 } : x)))} />
-            <NumberField label="Length" unit="s" min={0.001} value={s.duration} onCommit={(v) => set(['flows', name, 'spikes'], flow.spikes.map((x, j) => (j === i ? { ...x, duration: v ?? 1 } : x)))} />
-            <NumberField label="Traffic" unit="×" min={0.001} value={s.multiplier} onCommit={(v) => set(['flows', name, 'spikes'], flow.spikes.map((x, j) => (j === i ? { ...x, multiplier: v ?? 2 } : x)))} />
+          <div className="row-card spike-flow" key={i}>
+            <PresetField
+              label="How big"
+              value={s.multiplier}
+              presets={SPIKE}
+              format={(v) => `×${v}`}
+              onCommit={(v) => set(['flows', name, 'spikes'], flow.spikes.map((x, j) => (j === i ? { ...x, multiplier: v ?? 2 } : x)))}
+              custom={(v, commit) => <NumberField label="Times usual" unit="×" min={0.001} value={v} onCommit={commit} />}
+            />
+            <NumberField label="Starts at" unit="s" min={0} value={s.start} onCommit={(v) => set(['flows', name, 'spikes'], flow.spikes.map((x, j) => (j === i ? { ...x, start: v ?? 0 } : x)))} />
+            <NumberField label="Lasts" unit="s" min={0.001} value={s.duration} onCommit={(v) => set(['flows', name, 'spikes'], flow.spikes.map((x, j) => (j === i ? { ...x, duration: v ?? 1 } : x)))} />
             <button className="icon" aria-label="Remove spike" onClick={() => set(['flows', name, 'spikes'], flow.spikes.length > 1 ? flow.spikes.filter((_, j) => j !== i) : undefined)}>
               ✕
             </button>
           </div>
         ))}
-        <button className="link" onClick={() => set(['flows', name, 'spikes'], [...flow.spikes, { start: Math.round(config.duration / 3), duration: 60, multiplier: 2 }])}>
+        <button className="link" onClick={() => set(['flows', name, 'spikes'], [...flow.spikes, { start: Math.round(config.duration / 3), duration: 30, multiplier: 3 }])}>
           + Add spike
         </button>
       </div>
 
-      <div className="subsection">
-        <h4>The user</h4>
-        <div className="field-grid three">
-          <NumberField label="Gives up after" unit="s" optional min={0.001} placeholder="never" value={flow.request.timeout} onCommit={(v) => set([...root, 'timeout'], v ?? undefined)} />
-          <NumberField label="Retries" integer min={0} max={10} value={flow.request.retries} onCommit={(v) => set([...root, 'retries'], v ? v : undefined)} />
-          <NumberField label="Backoff" unit="s" min={0} value={flow.request.backoff} onCommit={(v) => set([...root, 'backoff'], v ? v : undefined)} />
+      {advanced && (
+        <div className="subsection">
+          <h4>Advanced</h4>
+          <div className="field-grid three">
+            <label className="field">
+              <span>Arrivals</span>
+              <select value={flow.arrivals} onChange={(e) => set(['flows', name, 'arrivals'], e.target.value === 'poisson' ? undefined : 'constant')}>
+                <option value="poisson">Random</option>
+                <option value="constant">Evenly spaced</option>
+              </select>
+            </label>
+            <NumberField label="User retries" integer min={0} max={10} value={flow.request.retries} onCommit={(v) => set([...root, 'retries'], v ? v : undefined)} />
+            <NumberField label="Backoff" unit="s" min={0} value={flow.request.backoff} onCommit={(v) => set([...root, 'backoff'], v ? v : undefined)} />
+          </div>
+          <h4>What each request does</h4>
+          <CallTree call={flow.request} path={root} config={config} onEdit={onEdit} isRoot />
         </div>
-      </div>
-
-      <div className="subsection">
-        <h4>What each request does</h4>
-        <CallTree call={flow.request} path={root} config={config} onEdit={onEdit} isRoot />
-      </div>
+      )}
 
       <DeleteButton
-        label={`Delete flow ${name}`}
+        label={`Delete ${name}`}
         problem={null}
         onDelete={() => {
           onEdit((doc) => deleteFlow(doc, name))
@@ -362,6 +510,14 @@ function FlowInspector({ name, config, onSelect, onEdit }: ItemProps) {
       />
     </div>
   )
+}
+
+/** A call tree as one line, e.g. "api → feed → (db, profiles ×10, ads)". */
+function pathText(call: CallSpec): string {
+  const kids = [...call.calls, ...call.then]
+  if (!kids.length) return call.node
+  const parts = kids.map((k) => pathText(k) + (k.repeat > 1 ? ` ×${k.repeat}` : ''))
+  return `${call.node} → ${parts.length === 1 ? parts[0] : `(${parts.join(', ')})`}`
 }
 
 function callSummary(c: CallSpec): string {
